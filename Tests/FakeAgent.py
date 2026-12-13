@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Local stdio fixture. Pause each answer until the test has inspected the next question."""
+import json
+import pathlib
+import sys
+import time
+import uuid
+
+sid, turn = str(uuid.uuid4()), str(uuid.uuid4())
+
+
+def emit(**message):
+    print(json.dumps(message), flush=True)
+
+
+def wait_for_release():
+    for _ in range(500):
+        if pathlib.Path("release").exists():
+            return
+        time.sleep(0.02)
+    raise TimeoutError("test did not release reply")
+
+
+if sys.argv[1:] == ["models"]:
+    print("gemini-test\tGemini Test")
+    sys.exit(0)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    params = request["params"]
+    result = {}
+    if method == "model/list":
+        result = {"data": [{"model": "gpt-test", "displayName": "GPT Test"}]}
+    elif method == "thread/resume":
+        sid = params["threadId"]
+        result = {"thread": {"id": sid}}
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        result = {"sessionId": sid}
+    elif method == "thread/start":
+        result = {"thread": {"id": sid}}
+    elif method == "session/new":
+        result = {"sessionId": sid}
+    elif method == "thread/read":
+        result = {"thread": {"id": params["threadId"], "test": sid}}
+    elif method == "turn/start":
+        pathlib.Path("GPT.parts").write_text(json.dumps(params["input"]), encoding="utf-8")
+        pathlib.Path("GPT").write_text(params["input"][0]["text"], encoding="utf-8")
+        result = {"turn": {"id": turn}}
+    elif method == "session/prompt":
+        pathlib.Path("Gemini.parts").write_text(json.dumps(params["prompt"]), encoding="utf-8")
+        pathlib.Path("Gemini").write_text(params["prompt"][0]["text"], encoding="utf-8")
+        emit(method="session/update", params={"sessionId": sid, "update": {
+            "sessionUpdate": "usage_update", "used": 13484, "size": 1048576}})
+        emit(method="session/update", params={"sessionId": "unrelated", "update": {
+            "sessionUpdate": "usage_update", "used": 12, "size": 13}})
+        if "RETURN_FILES" in params["prompt"][0]["text"]:
+            wait_for_release()
+            def chunk(session, kind, **part):
+                emit(method="session/update", params=dict(sessionId=session, update=dict(
+                    sessionUpdate=kind, content=part)))
+            url = pathlib.Path("GPT image.png").absolute().as_uri()
+            chunk("wrong", "agent_message_chunk", type="resource_link", uri=url)
+            chunk(sid, "agent_thought_chunk", type="resource_link", uri=url)
+            chunk(sid, "agent_message_chunk", type="image", mimeType="image/png",
+                  data=pathlib.Path("image64").read_text(encoding="utf-8"))
+            chunk(sid, "agent_message_chunk", type="resource_link",
+                  uri=pathlib.Path("Gemini.pdf").absolute().as_uri())
+            emit(id=request["id"], result={"stopReason": "end_turn"})
+            continue
+        if "PERMISSION_" in params["prompt"][0]["text"]:
+            call = dict(toolCallId="test-call", kind="execute", title="check",
+                        rawInput={"CommandLine": "python3 -c 'print(1)'", "Cwd": "/tmp"})
+            emit(method="session/update", params={"sessionId": sid, "update": dict(call, sessionUpdate="tool_call")})
+            options = [dict(optionId="never-pick", kind="allow_always"),
+                       dict(optionId="no", kind="reject_once"), dict(optionId="yes", kind="allow_once")]
+            for n, session in enumerate(["wrong", sid]):
+                emit(id="perm"+str(n), method="session/request_permission",
+                     params=dict(sessionId=session, toolCall=dict(toolCallId="test-call"), options=options))
+                decision = json.loads(sys.stdin.readline())
+                assert decision["id"] == "perm"+str(n)
+                outcome = decision["result"]["outcome"]
+                if n == 0:
+                    assert outcome == {"outcome": "cancelled"}
+                else:
+                    expected = "yes" if "PERMISSION_OK" in params["prompt"][0]["text"] else "no"
+                    assert outcome == {"outcome": "selected", "optionId": expected}
+            if "PERMISSION_STOP" in params["prompt"][0]["text"]:
+                emit(id=request["id"], result={"stopReason": "end_turn"})
+                continue
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLY"}}
+        emit(method="session/update", params={"sessionId": sid, "update": update})
+        wait_for_release()
+        result = {"stopReason": "end_turn"}
+    emit(id=request["id"], result=result)
+    if method == "turn/start":
+        ids = dict(threadId=sid, turnId=turn)
+        if "CODEX_CANCEL" in params["input"][0]["text"]:
+            emit(id=6, method="item/commandExecution/requestApproval",
+                 params=dict(ids, itemId="test", command="printf test", availableDecisions=["accept", "cancel"]))
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == 6 and reply["result"] == {"decision": "cancel"}
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="interrupted")))
+            continue
+        if "CODEX_CHECK" in params["input"][0]["text"]:
+            def approve(number, kind, data, expected):
+                emit(id=number, method="item/" + kind + "/requestApproval",
+                     params=dict(ids, itemId="tool-1", startedAtMs=1, **data))
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == number and reply["result"] == expected
+
+            emit(id="other", method="item/commandExecution/requestApproval",
+                 params=dict(ids, turnId="stale", itemId="tool-1", command="wrong"))
+            stale = json.loads(sys.stdin.readline())
+            assert stale["id"] == "other" and "error" in stale
+            approve(80, "commandExecution",
+                    dict(command="echo gpt-only", cwd="/tmp", availableDecisions=["accept", "decline"]),
+                    {"decision": "accept"})
+            def patch(path):
+                return [dict(path=path, kind={"type": "update"}, diff="-before\n+after")]
+            emit(method="item/started", params=dict(ids, item=dict(type="fileChange", id="tool-1",
+                                                                     changes=patch("old.txt"))))
+            emit(method="item/fileChange/patchUpdated",
+                 params=dict(ids, itemId="tool-1", changes=patch("updated.txt")))
+            approve("patch", "fileChange", {}, {"decision": "decline"})
+            emit(method="item/completed", params=dict(ids, item=dict(type="fileChange", id="tool-1")))
+            approve(82, "fileChange", {}, {"decision": "decline"})
+            rights = dict(fileSystem=dict(read=["/tmp/sample"]), network=dict(enabled=True))
+            approve("network", "permissions", dict(cwd="/tmp", permissions=rights),
+                    {"permissions": rights, "scope": "turn"})
+            approve(84, "permissions", dict(cwd="/tmp", permissions=rights),
+                    {"permissions": {}, "scope": "turn"})
+            approve(85, "commandExecution", dict(command="echo session", availableDecisions=[
+                "accept", "acceptForSession", "decline"]), {"decision": "acceptForSession"})
+        emit(method="item/started", params=dict(ids, item={"type": "commandExecution"}))
+        usage = dict(last=dict(totalTokens=19052, inputTokens=18642, cachedInputTokens=18432,
+                               outputTokens=410, reasoningOutputTokens=161),
+                     total=dict(totalTokens=99999), modelContextWindow=258400)
+        emit(method="thread/tokenUsage/updated", params=dict(ids, tokenUsage=usage))
+        emit(method="item/started", params=dict(ids, turnId="wrong", item={"type": "webSearch"}))
+        emit(method="thread/tokenUsage/updated", params=dict(ids, threadId="wrong",
+             tokenUsage=dict(usage, modelContextWindow=123)))
+        wait_for_release()
+        item = dict(type="agentMessage", phase="final_answer", text="REPLY")
+        if "RETURN_FILES" in params["input"][0]["text"]:
+            for tid, name in [(turn, "GPT image.png"), ("wrong", "Gemini.pdf")]:
+                generated = dict(type="imageGeneration", status="completed",
+                                 savedPath=str(pathlib.Path(name).absolute()))
+                emit(method="item/completed", params=dict(ids, turnId=tid, item=generated))
+            item["text"] = "![图](GPT%20image.png) [表](data.csv)"
+        emit(method="item/completed", params=dict(ids, item=item))
+        emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))

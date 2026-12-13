@@ -1,0 +1,183 @@
+import AppKit
+import SwiftUI
+
+enum ReadingWindow: String {
+  case discussion, independent, picker
+  func initialSize(_ area: NSSize) -> NSSize {
+    switch self {
+    case .discussion, .independent:
+      if area.width <= 1600 { return area }
+      return NSSize(width: floor(area.width * 0.9), height: floor(area.height * 0.94))
+    case .picker:
+      return NSSize(
+        width: min(area.width, max(800, min(1220, floor(area.width * 0.72)))),
+        height: floor(area.height * 0.91))
+    }
+  }
+}
+
+final class RelayWindow: NSWindow, NSWindowDelegate {
+  init(title: String, resizable: Bool = false) {
+    super.init(
+      contentRect: .zero,
+      styleMask: resizable ? [.titled, .closable, .resizable] : [.titled, .closable],
+      backing: .buffered, defer: false)
+    self.title = title
+    isReleasedWhenClosed = false
+    delegate = self
+  }
+  var commandHandler: ((String) -> Bool)?
+  var mentionHandler: ((UInt16) -> Bool)?
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .keyDown, let editor = firstResponder as? NSTextView, !editor.hasMarkedText(),
+      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+      mentionHandler?(event.keyCode) == true
+    {
+      return
+    }
+    super.sendEvent(event)
+  }
+  var becameKey: (() -> Void)?
+  func windowDidBecomeKey(_ notification: Notification) { becameKey?() }
+  func fitForReading(_ kind: ReadingWindow) {
+    guard
+      let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        ?? NSScreen.main
+    else {
+      center()
+      return
+    }
+    let area = screen.visibleFrame
+    let name = "Relay-\(kind.rawValue)-\(Int(screen.frame.width))x\(Int(screen.frame.height))"
+    let size = kind.initialSize(area.size)
+    setFrame(
+      NSRect(
+        x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width,
+        height: size.height
+      ).integral, display: false)
+    setFrameAutosaveName(name)
+    if !area.contains(frame) {
+      let w = min(area.width, frame.width)
+      let h = min(area.height, frame.height)
+      setFrame(
+        NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h).integral,
+        display: false)
+    }
+  }
+  func present<Content: View>(_ content: Content, reading: ReadingWindow? = nil) {
+    let host = NSHostingView(rootView: content)
+    host.sizingOptions = [.minSize]
+    contentView = host
+    if let reading {
+      fitForReading(reading)
+    } else {
+      setContentSize(host.fittingSize)
+      center()
+    }
+    app.activate(ignoringOtherApps: true)
+    defer {
+      orderOut(nil)
+      contentView = nil
+    }
+    NSApp.runModal(for: self)
+  }
+  var onClose: (() -> Bool)?
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if let onClose { return onClose() }
+    NSApp.stopModal(withCode: .cancel)
+    return false
+  }
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
+      let key = event.charactersIgnoringModifiers, commandHandler?(key) == true { return true }
+    if firstResponder is NSTextView,
+      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
+      let key = event.charactersIgnoringModifiers,
+      let action = ["v": "paste:", "a": "selectAll:", "c": "copy:", "x": "cut:", "z": "undo:"][key]
+    {
+      return NSApp.sendAction(NSSelectorFromString(action), to: nil, from: self)
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
+enum PairEdit {
+  case save(String)
+  case remove
+}
+struct PairPanel: View {
+  let pair: Pair
+  let conflicts: [Pair]?
+  let finish: (PairEdit?) -> Void
+  @State var name: String
+  private var replacing: Bool { !(conflicts?.isEmpty ?? true) }
+  private func chat(_ model: String, title: String, id: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 12) {
+      Text(model).fontWeight(.medium).frame(width: 68, alignment: .leading)
+      Text(title.isEmpty ? "未命名对话" : title).lineLimit(2).fixedSize(
+        horizontal: false, vertical: true
+      ).frame(maxWidth: .infinity, alignment: .leading)
+      Text(String(id.suffix(6))).font(.system(size: 11, design: .monospaced)).foregroundStyle(
+        .tertiary
+      ).fixedSize()
+    }.help(title + " · " + id)
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(spacing: 12) {
+          Text("配对名称").frame(width: 68, alignment: .leading)
+          TextField("默认用对话标题", text: $name).textFieldStyle(.roundedBorder).controlSize(.large)
+            .accessibilityLabel("配对名称")
+        }
+        Divider()
+        chat("GPT", title: pair.codexName, id: pair.thread)
+        chat("Gemini", title: pair.agName, id: pair.conversation)
+        if let conflicts {
+          if replacing {
+            VStack(alignment: .leading, spacing: 6) {
+              Label("替换后将解除以下配对", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+              ForEach(conflicts.indices, id: \.self) { i in
+                let old = conflicts[i]
+                Text(
+                  (old.nickname.map { $0 + " · " } ?? "")
+                    + old.describe(old.codexName, old.thread, length: 18) + " ⇄ "
+                    + old.describe(old.agName, old.conversation, length: 18)
+                ).lineLimit(3).help(old.details)
+              }
+            }.font(.callout)
+          } else {
+            Text("配对只关联这两个对话，不会发送消息。").foregroundStyle(.secondary).font(.callout)
+          }
+        } else {
+          HStack(spacing: 12) {
+            Text("上次使用").frame(width: 68, alignment: .leading)
+            Text(pair.usage)
+          }.font(.callout).foregroundStyle(.secondary)
+        }
+      }.padding(20)
+      Divider()
+      HStack(spacing: 10) {
+        if conflicts == nil {
+          Button("解除配对…") { finish(.remove) }.buttonStyle(.link).foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button("取消") { finish(nil) }.keyboardShortcut(.cancelAction)
+        Button(conflicts == nil ? "保存" : (replacing ? "替换配对" : "配对")) { finish(.save(name)) }
+          .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+      }.controlSize(.large).padding(.horizontal, 20).padding(.vertical, 14)
+    }.frame(width: 520).fixedSize(horizontal: false, vertical: true)
+  }
+}
+func editPairWindow(_ pair: Pair, conflicts: [Pair]?) -> PairEdit? {
+  var result: PairEdit?
+  let window = RelayWindow(title: conflicts == nil ? "管理配对" : "配对当前对话")
+  let panel = PairPanel(
+    pair: pair, conflicts: conflicts,
+    finish: { action in
+      result = action
+      NSApp.stopModal()
+    }, name: pair.nickname ?? "")
+  window.present(panel)
+  return result
+}
