@@ -389,7 +389,7 @@ final class CLIJob {
     try rpc.initializeCodex(experimental: true)
     var p: JSON = [
       "model": config.gpt.id, "cwd": config.directory.path,
-      "runtimeWorkspaceRoots": ([config.directory] + (config.additional ?? [])).map { $0.path },
+      "runtimeWorkspaceRoots": config.roots.map { $0.path },
     ]
     if let previous {
       p["threadId"] = previous
@@ -510,7 +510,7 @@ final class CLIJob {
     } else {
       try gpt(config, q, previous, fork: fork)
     }
-    files = outputs.resolve(text, room: roomID, roots: [config.directory] + (config.additional ?? []))
+    files = outputs.resolve(text, room: roomID, roots: config.roots)
     guard !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw Fail(permissionIssue ?? "未收到完整回复。")
     }

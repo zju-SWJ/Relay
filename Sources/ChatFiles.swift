@@ -251,6 +251,35 @@ private struct FileThumbnail: View {
   }
 }
 
+// Resolve on click as well as on receipt. Older messages may have no saved attachments.
+struct ReplyFileLinks: ViewModifier {
+  let roots: [URL]
+  @State private var problem: String?
+
+  func body(content: Content) -> some View {
+    content.environment(\.openURL, OpenURLAction { link in
+      guard link.scheme == nil || link.isFileURL else { return .systemAction }
+      guard let file = ReplyFiles.localFile(link, roots: roots) else {
+        problem = "找不到可读取的文件，或多个工作文件夹中存在同一路径。\n\(link.path)"
+        return .discarded
+      }
+      guard !FileManager.default.isExecutableFile(atPath: file.path) else {
+        problem = "无法从回答中直接运行可执行文件。\n\(file.path)"
+        return .discarded
+      }
+      let config = NSWorkspace.OpenConfiguration()
+      config.promptsUserIfNeeded = false
+      NSWorkspace.shared.open(file, configuration: config) { _, error in
+        if let error { problem = error.localizedDescription + "\n" + file.path }
+      }
+      return .handled
+    })
+    .alert("无法打开文件", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+      Button("好", role: .cancel) {}
+    } message: { Text(verbatim: problem ?? "") }
+  }
+}
+
 // Collect only outputs belonging to one completed answer. Never scan the
 // folder for recently changed files or infer attachments from tool inputs.
 struct ReplyFiles {
@@ -293,6 +322,28 @@ struct ReplyFiles {
     "pdf","txt","md","csv","tsv","json","doc","docx","xls","xlsx","ppt","pptx",
     "rtf","pages","numbers","key","odt","ods","odp","tex","zip"
   ]
+
+  static func localFile(_ link: URL, roots: [URL]) -> URL? {
+    guard link.scheme == nil || link.isFileURL, (link.host ?? "").isEmpty,
+      !link.absoluteString.hasPrefix("//") else { return nil }
+    let path = link.path
+    guard !path.isEmpty, !path.contains("\0"), !path.hasPrefix("//") else { return nil }
+    if path.hasPrefix("/") {
+      guard link.isFileURL || link.absoluteString.hasPrefix("/") else { return nil }
+      let file = URL(fileURLWithPath: path, isDirectory: false)
+      return readableFile(file) ? file : nil
+    }
+    guard !link.isFileURL else { return nil }
+    let matches = roots.compactMap { root -> URL? in
+      let file = root.appendingPathComponent(path, isDirectory: false).standardizedFileURL
+      let directory = root.resolvingSymlinksInPath().path
+      guard file.resolvingSymlinksInPath().path.hasPrefix(directory == "/" ? "/" : directory + "/"),
+        readableFile(file) else { return nil }
+      return file
+    }
+    return matches.count == 1 ? matches[0] : nil
+  }
+
   private static func save(_ mime: String, _ data: String, in directory: URL) -> URL? {
     guard data.utf8.count <= 48 * 1024 * 1024,
       let bytes = Data(base64Encoded: data), !bytes.isEmpty,
@@ -327,24 +378,19 @@ struct ReplyFiles {
     let ns = text as NSString
     for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
       guard let range = (1...3).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }) else { continue }
-      let raw = ns.substring(with: range).trimmingCharacters(in: CharacterSet(charactersIn: ".,;"))
-      let path = raw.hasPrefix("file:///") ? URL(string: raw)?.path : raw.removingPercentEncoding ?? raw
-      guard let path, !path.contains("://"), !path.hasPrefix("//"),
-        !path.contains("\0"), !path.isEmpty else { continue }
-      let ext = (path as NSString).pathExtension.lowercased()
-      guard Self.documents.contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .image) == true else { continue }
-      if path.hasPrefix("/") {
-        let url = URL(fileURLWithPath: path, isDirectory: false)
-        if readableFile(url) { files.append(url) }
-      } else {
-        let matches = roots.compactMap { root -> URL? in
-          let url = root.appendingPathComponent(path, isDirectory: false).standardizedFileURL
-          guard url.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/"),
-            readableFile(url) else { return nil }
-          return url
-        }
-        if matches.count == 1 { files.append(matches[0]) }
+      var raw = ns.substring(with: range)
+      if range == match.range(at: 3) {
+        while let last = raw.last, ".,;".contains(last) { raw.removeLast() }
       }
+      // Preserve existing escapes in mixed paths such as 论文%201.pdf.
+      // In a bare or quoted path, # and ? are literal filename characters.
+      let isLink = range == match.range(at: 1) || raw.hasPrefix("file:///")
+      let allowed = CharacterSet.urlPathAllowed.union(CharacterSet(charactersIn: isLink ? "%?#" : "%"))
+      guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed),
+        let link = URL(string: encoded) else { continue }
+      let ext = link.pathExtension.lowercased()
+      guard Self.documents.contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .image) == true else { continue }
+      if let file = Self.localFile(link, roots: roots) { files.append(file) }
     }
     return uniqueFiles(files)
   }

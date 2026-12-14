@@ -668,6 +668,7 @@ private struct RoomTranscript: View {
     // Scroll position and paging change more often than the underlying conversation.
     TranscriptRows(room: room, sideBySide: sideBySide, composerHeight: composerHeight,
       rows: ResponseGroup.make(room.discussion.lines, pending: room.pending))
+      .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
   }
 }
 
@@ -1275,6 +1276,7 @@ struct RoomView: View {
         .popover(isPresented: $previewing, arrowEdge: .bottom) {
           SharingPreview(discussion: room.discussion,
             target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
+            .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
         }
       Button(action: toggleSharing) {
         SharingGlyph(progress: on ? 1 : 0)

@@ -220,7 +220,7 @@ do {
     "两次点名单问乱序到达，仍跟原问题排列")
 }
 import Textual
-MainActor.assumeIsolated {
+try MainActor.assumeIsolated {
   let source = #"""
   #### 标题
   说**“例子”**时，$\rho_{\mathcal{U}}\approx 0.8$。
@@ -296,6 +296,38 @@ MainActor.assumeIsolated {
   check(rawText.contains(#"x_y 和 $\unknown{a}{b}$"#) && rawText.contains("**保留** $x^2$"),
     "未支持的公式和代码保持原文")
   check(parse("![图片](https://example.org/p.png)").runs.allSatisfy { $0.imageURL == nil }, "禁止加载远程图片")
+  do {
+    let root = base.standardizedFileURL.appendingPathComponent("project")
+    let other = base.standardizedFileURL.appendingPathComponent("other")
+    let paper = root.appendingPathComponent("paper")
+    let pdf = paper.appendingPathComponent("latest.pdf")
+    let tex = paper.appendingPathComponent("main.tex")
+    let spaced = other.appendingPathComponent("论文 1.pdf")
+    let manager = FileManager.default
+    try manager.createDirectory(at: paper, withIntermediateDirectories: true)
+    try manager.createDirectory(at: other, withIntermediateDirectories: true)
+    for file in [pdf, tex, spaced] { try Data().write(to: file) }
+    let roots = [root, other]
+    let text = "**[查看论文 PDF](./paper/latest.pdf)** ｜ [LaTeX 源码](./paper/main.tex)"
+    @MainActor func linked(_ text: String) -> [URL] {
+      parse(text).runs.compactMap { $0.link }.compactMap { ReplyFiles.localFile($0, roots: roots) }
+    }
+    func attached(_ text: String) -> [URL] {
+      ReplyFiles().resolve(text, room: UUID(), roots: roots)
+    }
+    check(linked(text) == [pdf, tex] && attached(text) == [pdf, tex], "正文与附件保留 ./ 相对路径")
+    let encoded = "[论文](论文%201.pdf#page=2)"
+    check(linked(encoded) == [spaced] && attached(encoded) == [spaced], "附加目录中的中文、空格与片段")
+    check(linked("[PDF](\(pdf.path(percentEncoded: true))) [源码](\(tex.absoluteString)#L12)") == [pdf, tex], "绝对路径与文件 URL")
+    try Data().write(to: base.appendingPathComponent("outside.pdf"))
+    try manager.createSymbolicLink(at: root.appendingPathComponent("outside"), withDestinationURL: base)
+    let invalid = "[越界](../outside.pdf) [别名](outside/outside.pdf) [远程](//host\(pdf.path(percentEncoded: true)))"
+    check(linked(invalid).isEmpty && attached(invalid).isEmpty, "相对链接不能越过工作目录或指向远程主机")
+    try Data().write(to: root.appendingPathComponent(spaced.lastPathComponent))
+    check(linked(encoded).isEmpty && attached(encoded).isEmpty, "跨目录同名文件不猜测")
+    try manager.removeItem(at: pdf)
+    check(linked(text) == [tex] && attached(text) == [tex], "文件移走后重新判断链接")
+  }
   for literal in [#"`$x$`"#, "~~~swift\n$x$\n~~~", "```txt\n$x$", "    $x$"] {
     let code = parse(literal)
     check(code.runs.allSatisfy { $0.textual.attachment == nil } && String(code.characters).contains("$x$"),

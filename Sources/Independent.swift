@@ -70,6 +70,7 @@ struct IndependentConfig: Codable {
   let gpt: ModelOption
   let gemini: ModelOption
   var additional: [URL]?
+  var roots: [URL] { [directory] + (additional ?? []) }
   var directoryArgs: [String] { (additional ?? []).flatMap { ["--add-dir", $0.path] } }
   static func label(_ folders: [URL]) -> String {
     guard let first = folders.first else { return "" }
