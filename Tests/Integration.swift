@@ -102,6 +102,41 @@ do {
   history.forget(old.id)
 }
 do {
+  let history = GroupHistory()
+  let room = Room(independent: mockConfig)
+  let question = room.discussion.begin([.gpt], "查找测试")[0]
+  room.discussion.accept(question, reply: "会话内命中")
+  room.input = "保留草稿"
+  let panel = RelayWindow(title: "会话内搜索", resizable: true)
+  let original = keyBindings
+  keyBindings = ShortcutMap()
+  defer { panel.orderOut(nil); keyBindings = original }
+  panel.contentView = history.workspaceView()
+  panel.commandHandler = { NotificationCenter.default.post(name: .relayCommand, object: $0) }
+  panel.composingRoom = { room }
+  panel.setContentSize(NSSize(width: 1150, height: 650))
+  panel.alphaValue = 0
+  panel.makeKeyAndOrderFront(nil)
+  history.select(room)
+  check(waitUntil { room.composing && (panel.firstResponder as? NSTextView)?.string == room.input },
+    "侧栏展开时从已有草稿开始查找")
+  func press(_ code: Int, _ text: String, _ flags: NSEvent.ModifierFlags) {
+    panel.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+      windowNumber: panel.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+      isARepeat: false, keyCode: UInt16(code))!)
+  }
+  press(kVK_ANSI_F, "f", [.command])
+  check(waitUntil {
+    guard let field = panel.firstResponder as? NSTextView else { return false }
+    return field.string.isEmpty && field.convert(field.bounds, to: nil).minX > 260
+  }, "第一次按 ⌘F 将光标移到对话顶部，跳过侧栏搜索框")
+  (panel.firstResponder as? NSTextView)?.insertText("会话内命中", replacementRange: NSRange(location: NSNotFound, length: 0))
+  check(waitUntil { room.searchMatch == room.discussion.lines.last?.id }, "输入的关键词只定位当前对话里的回答")
+  press(kVK_Escape, "\u{1b}", [])
+  check(waitUntil { room.composing && room.searchMatch == nil && room.input == "保留草稿" },
+    "退出搜索后回到草稿")
+}
+do {
   let room = Room(independent: mockConfig)
   let panel = RelayWindow(title: "选区引用")
   let line = DiscussionLine("GPT", "这段文字是回答")

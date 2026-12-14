@@ -147,11 +147,13 @@ private struct ChatRow<Actions: View>: View {
   }
 }
 
+private enum SearchField { case sidebar, conversation }
+
 private struct ConversationSearch: View {
   let room: Room
   let history: GroupHistory
+  let focus: FocusState<SearchField?>.Binding
   let dismiss: () -> Void
-  @FocusState private var focused: Bool
   @State private var query = ""
   @State private var hits = [MessageMatch]()
   @State private var searched = ""
@@ -171,7 +173,7 @@ private struct ConversationSearch: View {
     HStack(spacing: 6) {
       Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
       TextField("搜索当前对话", text: $query)
-        .textFieldStyle(.plain).focused($focused)
+        .textFieldStyle(.plain).focused(focus, equals: .conversation)
         .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? 1 : -1) }
         .onExitCommand(perform: dismiss)
       if ready {
@@ -189,8 +191,13 @@ private struct ConversationSearch: View {
         .help("关闭搜索").accessibilityLabel("关闭搜索")
     }.buttonStyle(.plain).padding(.horizontal, 9).frame(height: 32)
       .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
-      .onAppear { room.suggestion = nil; focused = true }
-      .onRelayCommand { if $0 == .search { focused = true } }
+      .onAppear {
+        room.suggestion = nil
+        // Wait until AppKit has installed the new field in the key window.
+        DispatchQueue.main.async {
+          if history.active === room { focus.wrappedValue = .conversation }
+        }
+      }
       .onDisappear { room.searchMatch = nil }
       .task(id: term) {
         let text = term
@@ -229,7 +236,7 @@ struct Workspace: View {
   @State private var resizeWidth: CGFloat?
   @Environment(\.colorScheme) private var scheme
   @State private var collapsed = Set<String>()
-  @FocusState private var searching: Bool
+  @FocusState private var searchFocus: SearchField?
   private var key: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var recent: [GroupHistory.Entry] {
     let filtered = history.entries.values.filter {
@@ -247,7 +254,7 @@ struct Workspace: View {
     }
   }
   private func open(_ action: () -> Void) {
-    searching = false
+    searchFocus = nil
     drawer = false
     action()
   }
@@ -403,7 +410,8 @@ struct Workspace: View {
       }.buttonStyle(.plain).padding(.horizontal, 21)
       HStack(spacing: 7) {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("搜索对话、消息或文件夹", text: $query).textFieldStyle(.plain).focused($searching)
+        TextField("搜索对话、消息或文件夹", text: $query)
+          .textFieldStyle(.plain).focused($searchFocus, equals: .sidebar)
         if !query.isEmpty {
           Button {
             query = ""
@@ -428,12 +436,17 @@ struct Workspace: View {
       .onChange(of: query) { _, value in
         if !value.isEmpty { collapsed.removeAll() }
       }
-      .onChange(of: searching) { _, value in
-        if value { finding = false; history.active?.suggestion = nil }
+      .onChange(of: searchFocus) { _, value in
+        if value == .sidebar { history.active?.suggestion = nil }
       }
   }
+  private func findInConversation() {
+    drawer = false
+    if finding { searchFocus = .conversation }
+    else { finding = true }
+  }
   private var findButton: some View {
-    Button { finding = true } label: {
+    Button(action: findInConversation) {
       Image(systemName: "magnifyingglass").font(.system(size: 15))
         .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
     }.buttonStyle(.plain).help("搜索当前对话").accessibilityLabel("搜索当前对话")
@@ -458,7 +471,7 @@ struct Workspace: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .overlay { TitleDragArea() }
         }
-        ConversationSearch(room: room, history: history) {
+        ConversationSearch(room: room, history: history, focus: $searchFocus) {
           finding = false
           room.focusDraft = true
         }.frame(maxWidth: width >= 680 ? 400 : .infinity).layoutPriority(1).id(room.id)
@@ -567,12 +580,12 @@ struct Workspace: View {
         switch action {
         case .search:
           if history.active != nil {
-            drawer = false
-            searching = false
-            finding = true
+            findInConversation()
           } else {
             if narrow { drawer = true } else { hidden = false }
-            DispatchQueue.main.async { searching = true }
+            DispatchQueue.main.async {
+              if history.active == nil { searchFocus = .sidebar }
+            }
           }
         case .sidebar: toggleSidebar(narrow)
         default: break
