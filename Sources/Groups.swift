@@ -11,6 +11,7 @@ struct GroupRecord: Codable {
   let draft: String
   let files: [URL]?
   let interrupted: [Participant]
+  let followUps: [FollowUp]?
 
   init?(_ room: Room) {
     guard let config = room.independent else { return nil }
@@ -22,6 +23,7 @@ struct GroupRecord: Codable {
     sessions = room.sessions
     draft = room.input
     files = room.attachments.isEmpty ? nil : room.attachments
+    followUps = room.followUps.isEmpty ? nil : room.followUps
     interrupted = Participant.allCases.filter { room.pending[$0] != nil }
   }
 
@@ -38,6 +40,7 @@ struct GroupRecord: Codable {
     room.customTitle = customTitle
     room.discussion = discussion
     room.sessions = sessions
+    room.followUps = followUps ?? []
     room.input = draft
     room.attachments = files ?? []
     if !interrupted.isEmpty {
@@ -77,9 +80,11 @@ final class GroupHistory: ObservableObject {
     let title: String
     let date: Date
     let folders: [URL]
+    let hasUpdate: Bool
     init(_ record: GroupRecord) {
       id = record.id
       title = record.title
+      hasUpdate = record.discussion.unreadFollowUps?.isEmpty == false
       date = record.date
       folders = [record.config.directory] + (record.config.additional ?? [])
     }
@@ -115,14 +120,21 @@ final class GroupHistory: ObservableObject {
         (try? FileManager.default.contentsOfDirectory(
           at: storage.folder, includingPropertiesForKeys: nil)) ?? []
       var found = [UUID: Entry]()
+      var scheduled = [GroupRecord]()
       for url in urls where url.pathExtension == "json" {
         if let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
           let rec = try? storage.read(id)
         {
           found[id] = Entry(rec)
+          if rec.followUps?.isEmpty == false { scheduled.append(rec) }
         }
       }
-      DispatchQueue.main.async { [self, found] in
+      DispatchQueue.main.async { [self, found, scheduled] in
+        for record in scheduled where !deleted.contains(record.id) && rooms[record.id] == nil {
+          let room = record.restored()
+          rooms[room.id] = room
+          room.armFollowUps()
+        }
         entries.merge(found.filter { !deleted.contains($0.key) }) { current, _ in current }
         if active == nil, loading == nil, let entry = entries.values.max(by: { $0.date < $1.date })
         {
@@ -138,7 +150,10 @@ final class GroupHistory: ObservableObject {
     loading = nil
     guard active !== room else { return }
     let previous = active
-    if rooms[room.id] == nil { rooms[room.id] = room }
+    if rooms[room.id] == nil {
+      rooms[room.id] = room
+      room.armFollowUps()
+    }
     if let record = GroupRecord(room), entries[room.id] == nil {
       entries[room.id] = Entry(record)
     }
@@ -169,7 +184,7 @@ final class GroupHistory: ObservableObject {
     }
   }
 
-  func save(_ room: Room) {
+  func save(_ room: Room, persisted: ((Bool) -> Void)? = nil) {
     guard rooms[room.id] === room, let record = GroupRecord(room) else { return }
     let entry = Entry(record)
     if entries[record.id] != entry { entries[record.id] = entry }
@@ -185,12 +200,13 @@ final class GroupHistory: ObservableObject {
     io.async { [self] in
       let result = Result { try storage.save(record) }
       DispatchQueue.main.async { [self] in
+        if case .success = result { persisted?(true) } else { persisted?(false) }
         guard writes[room.id] == ticket else { return }
         writes[room.id] = nil
         if case .failure = result {
           room.notice = "群聊未能保存，请检查磁盘空间。"
           status("群聊保存失败", "⇄ !")
-        } else if active !== room && room.pending.isEmpty && room.loadingFiles == 0 {
+        } else if active !== room && room.pending.isEmpty && room.followUps.isEmpty && room.loadingFiles == 0 {
           rooms[room.id] = nil
         }
       }
@@ -226,6 +242,8 @@ final class GroupHistory: ObservableObject {
     deleted.insert(id)
     entries[id] = nil
     let room = rooms.removeValue(forKey: id)
+    room?.followUps.removeAll()
+    room?.followUpTimer?.invalidate()
     room?.pending.removeAll()
     room?.stopAll()
     try? FileManager.default.removeItem(at: Room.imageDirectory(id))
@@ -235,6 +253,7 @@ final class GroupHistory: ObservableObject {
       try? FileManager.default.removeItem(at: Room.imageDirectory(room.id))
     }
     for room in rooms.values where room.independent != nil {
+      room.followUpTimer?.invalidate()
       save(room)
       room.stopAll()
     }

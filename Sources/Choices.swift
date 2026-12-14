@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ChoiceCard: View {
-  @ObservedObject var room: Room
+  let room: Room
   let model: Participant
   let request: ChoiceWait
   @State private var picks = Set<Int>()

@@ -308,8 +308,37 @@ final class CLIJob {
       ], "required": ["question", "options"], "additionalProperties": false,
     ] as JSON,
   ]
+  struct ResumeFailure: Error {
+    let message: String
+    let canFork: Bool
+  }
+
+  // Retry is offered only before turn/start or session/prompt. Once a question
+  // may have reached the model, a second send could repeat an action.
+  private func openSession(_ params: JSON, previous: String?, fork: Bool, canFork: Bool) throws {
+    let method: String
+    if previous == nil { method = acp ? "session/new" : "thread/start" }
+    else if fork { method = acp ? "session/fork" : "thread/fork" }
+    else { method = acp ? "session/resume" : "thread/resume" }
+    do {
+      if fork && (previous == nil || !canFork) { throw Fail("当前会话无法创建分支。") }
+      let result = try request(method, params)
+      let id = acp ? result["sessionId"] as? String : (result["thread"] as? JSON)?["id"] as? String
+      guard let id, UUID(uuidString: id) != nil,
+        previous == nil || (fork ? previous != id : previous == id)
+      else { throw Fail("未能确认会话。") }
+      session = id
+    } catch where previous != nil {
+      let reason = (error as? Fail)?.description ?? error.localizedDescription
+      let message = reason.contains("already has an active writer")
+        ? "Codex 正在占用这条对话。释放后可重试，或在新分支继续。"
+        : (fork ? "无法创建分支。" : "无法恢复原对话。") + reason
+      throw ResumeFailure(message: message, canFork: canFork)
+    }
+  }
+
   private func gpt(
-    _ config: IndependentConfig, _ q: Question, _ previous: String?
+    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool
   ) throws {
     try rpc.initializeCodex(experimental: true)
     var p: JSON = [
@@ -322,8 +351,8 @@ final class CLIJob {
     } else {
       p["dynamicTools"] = [Self.tool]
     }
-    let result = try request(previous == nil ? "thread/start" : "thread/resume", p)
-    try identify((result["thread"] as? JSON)?["id"] as? String, previous)
+    if fork { p["deferGoalContinuation"] = true }
+    try openSession(p, previous: previous, fork: fork, canFork: true)
     var args: JSON = ["threadId": session, "input": try q.inputParts(gemini: false)]
     if !config.gpt.effort.isEmpty { args["effort"] = config.gpt.effort }
     let response = try request("turn/start", args)
@@ -348,9 +377,9 @@ final class CLIJob {
     }
   }
   private func gemini(
-    _ config: IndependentConfig, _ q: Question, _ previous: String?
+    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool
   ) throws {
-    _ = try request(
+    let info = try request(
       "initialize",
       [
         "protocolVersion": 1, "clientInfo": ["name": "relay", "version": "0.10"],
@@ -358,8 +387,9 @@ final class CLIJob {
       ])
     var p: JSON = ["cwd": config.directory.path, "mcpServers": []]
     if let previous { p["sessionId"] = previous }
-    let result = try request(previous == nil ? "session/new" : "session/resume", p)
-    try identify(result["sessionId"] as? String, previous)
+    let capabilities = info["agentCapabilities"] as? JSON
+    let sessions = capabilities?["sessionCapabilities"] as? JSON
+    try openSession(p, previous: previous, fork: fork, canFork: sessions?["fork"] is JSON)
     _ = try request("session/set_model", ["sessionId": session, "modelId": config.gemini.id])
     turn = q.marker
     var parts = try q.inputParts(gemini: true)
@@ -387,14 +417,8 @@ final class CLIJob {
       parts = [["type": "text", "text": replies.joined(separator: "\n")]]
     }
   }
-  private func identify(_ id: String?, _ previous: String?) throws {
-    guard let id, UUID(uuidString: id) != nil, previous == nil || previous == id else {
-      throw Fail("未能确认原会话，已暂停。")
-    }
-    session = id
-  }
   func run(
-    _ config: IndependentConfig, _ q: Question, previous: String?,
+    _ config: IndependentConfig, _ q: Question, previous: String?, fork: Bool,
     choice: @escaping (ChoiceWait) -> Void, started: @escaping (String) -> Void
   ) throws -> String {
     self.choice = choice
@@ -432,9 +456,9 @@ final class CLIJob {
       self.onReceipt = nil
     }
     if acp {
-      try gemini(config, q, previous)
+      try gemini(config, q, previous, fork: fork)
     } else {
-      try gpt(config, q, previous)
+      try gpt(config, q, previous, fork: fork)
     }
     files = outputs.resolve(text, room: roomID, roots: [config.directory] + (config.additional ?? []))
     guard !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

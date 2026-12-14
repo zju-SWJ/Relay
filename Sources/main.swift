@@ -674,6 +674,54 @@ func prepareStorage() throws {
   try FileManager.default.createDirectory(
     at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 }
+func observeCodexUpdates(_ name: String = "local.relay.codex.updated") {
+  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in
+    DispatchQueue.main.async {
+      for room in groups.rooms.values { room.checkCodexUpdate() }
+    }
+  }, name as CFString, nil, .deliverImmediately)
+}
+
+func installMainMenu() {
+  let bar = NSMenu()
+  func submenu(_ title: String) -> NSMenu {
+    let child = NSMenu(title: title)
+    bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = child
+    return child
+  }
+  let application = submenu("Relay")
+  application.addItem(withTitle: "关于 Relay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+  application.addItem(.separator())
+  application.addItem(withTitle: "快捷键设置…", action: #selector(PairControls.setKeys), keyEquivalent: ",").target = controls
+  application.addItem(.separator())
+  application.addItem(withTitle: "隐藏 Relay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+  application.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+    .keyEquivalentModifierMask = [.option, .command]
+  application.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+  application.addItem(.separator())
+  application.addItem(withTitle: "退出 Relay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+  let file = submenu("文件")
+  file.addItem(withTitle: "新对话…", action: #selector(PairControls.openIndependent), keyEquivalent: "n").target = controls
+  file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+  let edit = submenu("编辑")
+  edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+  edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+  edit.addItem(.separator())
+  edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+  edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+  edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+  edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+  let windows = submenu("窗口")
+  windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+  windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+  windows.addItem(.separator())
+  windows.addItem(withTitle: "打开 Relay", action: #selector(PairControls.openWorkspace), keyEquivalent: "").target = controls
+  app.windowsMenu = windows
+  app.mainMenu = bar
+}
+
 func start() {
   do {
     try prepareStorage()
@@ -695,6 +743,18 @@ func start() {
   permissions()
   setupPairs()
   app.delegate = controls
+  installMainMenu()
+  _ = NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+  ) { _ in
+    for room in groups.rooms.values where !room.followUps.isEmpty { room.armFollowUps() }
+  }
+  CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in
+    DispatchQueue.main.async {
+      for room in groups.rooms.values { room.checkGeminiUpdate() }
+    }
+  }, "local.relay.antigravity.updated" as CFString, nil, .deliverImmediately)
+  observeCodexUpdates()
   groups.load()
   DispatchQueue.main.async { groups.present() }
   var events = [kEventHotKeyPressed, kEventHotKeyReleased].map {

@@ -13,10 +13,17 @@ struct DiscussionLine: Identifiable, Codable {
   let text: String
   let regarding: String?
   let parallelID: UUID?
+  var singleQuestionID: UUID?
+  var choiceFor: UUID?
+  var followUpTo: UUID?
+  var addedAt: Date?
+  var questionID: UUID? { parallelID ?? singleQuestionID }
   let doubleQuestion: Bool
   let setting: String?
   var files: [URL]?
   var sharingAtSend: Bool?
+  // Only questions actually sent with a round label have this field.
+  var turnNumber: Int?
   var report: RunReport?
   // The question that carried this line to the other model and got a matching reply.
   var sentWith: UUID?
@@ -44,12 +51,14 @@ struct Question {
   let line: DiscussionLine
   let parallel: Bool
   let images: [URL]
+  var followUpTo: UUID?
 }
 
 // Each participant sees the messages shared since their last confirmed reply.
 // A late reply cannot acknowledge an overlapping question it never saw.
 struct Discussion: Codable {
   var lines: [DiscussionLine]
+  var unreadFollowUps: [UUID]?
   // A missing preference in an older archive means sharing was on.
   private var sharingEnabled: Bool?
   var sharing: Bool {
@@ -67,7 +76,80 @@ struct Discussion: Codable {
     lines.removeAll { $0.id == q.line.id }
   }
   private var delivered = [Participant: Set<UUID>]()
+  // A discarded, unconfirmed send may have reached a client. Never reuse its number.
+  private var lastIssuedTurn: Int?
   init(_ lines: [DiscussionLine]) { self.lines = lines }
+
+  // Build 27 and earlier sent unnumbered questions. Keep their original ordering,
+  // without assigning a round to imported excerpts or clarification answers.
+  private func priorTurns() -> [UUID: Int] {
+    var turns = [UUID: Int]()
+    let linked = Set(lines.compactMap { $0.questionID ?? $0.choiceFor })
+    for item in lines where item.speaker == "我" && item.regarding == nil {
+      if let number = item.turnNumber {
+        turns[item.id] = number
+      } else if item.sharingAtSend != nil || item.doubleQuestion || linked.contains(item.id) {
+        turns[item.id] = turns.count + 1
+      }
+    }
+    return turns
+  }
+
+  // Group only the outbound quotation. Keep the log and delivery receipts in arrival order.
+  private static func quotedHistory(
+    _ history: [DiscussionLine], unseen: Set<UUID>, turns: [UUID: Int]
+  ) -> String {
+    guard !unseen.isEmpty else { return "" }
+    var children = [UUID: [DiscussionLine]]()
+    var roots = [DiscussionLine]()
+    for item in history {
+      if let parent = item.questionID ?? item.choiceFor, turns[parent] != nil {
+        if unseen.contains(item.id) { children[parent, default: []].append(item) }
+      } else {
+        roots.append(item)
+      }
+    }
+
+    func quote(_ role: String, _ text: String) -> String {
+      "【\(role)】\n> " + text.replacingOccurrences(of: "\n", with: "\n> ")
+    }
+    func content(_ item: DiscussionLine) -> String {
+      let paths = item.files.map { extraPaths($0, in: item.text) } ?? []
+      return ([item.text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+    var blocks = [String]()
+    for item in roots {
+      let replies = children[item.id] ?? []
+      let missing = unseen.contains(item.id)
+      guard missing || !replies.isEmpty else { continue }
+      guard let turn = turns[item.id] else {
+        let reference = item.regarding.map { "（回应" + $0 + "）" } ?? ""
+        blocks.append(quote(item.speaker, reference + content(item)))
+        continue
+      }
+
+      var parts = [String]()
+      // A number alone is meaningful only if the recipient got the numbered question.
+      if missing || item.turnNumber == nil {
+        var original = missing ? content(item) : item.text
+        if !missing, let files = item.files, !files.isEmpty {
+          original += (original.isEmpty ? "" : "\n") + "附件：" + files.map(\.lastPathComponent).joined(separator: "、")
+        }
+        if original.isEmpty || ["@GPT", "@Gemini", "@GPT @Gemini"].contains(original) {
+          original += "（请接着讨论）"
+        }
+        parts.append(quote("第 \(turn) 轮 · 我的原问题", original))
+      }
+      for reply in replies {
+        let role = reply.choiceFor == nil ? reply.speaker
+          : (reply.speaker == "我" ? "我的选择" : "\(reply.speaker) 追问")
+        let label = reply.followUpTo == nil ? role : role + " 补充"
+        parts.append(quote("第 \(turn) 轮 · \(label)", content(reply)))
+      }
+      blocks.append(parts.joined(separator: "\n"))
+    }
+    return blocks.joined(separator: "\n\n")
+  }
 
   mutating func begin(_ targets: [Participant], _ input: String, explicit: Bool = true, files: [URL] = [], inlineImages: Bool = false)
     -> [Question]
@@ -77,6 +159,11 @@ struct Discussion: Codable {
     var line = DiscussionLine(
       "我", explicit ? recipients + (text.isEmpty ? "" : " " + text) : text,
       doubleQuestion: targets.count == 2)
+    // Allocate once per send, before splitting into per-model requests.
+    let turns = sharing || lastIssuedTurn == nil ? priorTurns() : [:]
+    let turn = (lastIssuedTurn ?? turns.values.max() ?? 0) + 1
+    lastIssuedTurn = turn
+    line.turnNumber = turn
     line.sharingAtSend = sharing
     if !files.isEmpty { line.files = files }
     let images = inlineImages ? files.filter(isChatImage) : []
@@ -97,22 +184,18 @@ struct Discussion: Codable {
     }
     let questions = targets.map { target -> Question in
       let marker = "【讨论 " + UUID().uuidString.prefix(8) + "】"
-      let unseen = historyLines.filter { delivered[target]?.contains($0.id) != true }
-      let shared = Set(unseen.map(\.id) + [line.id])
-      let history = unseen.map { item in
-        let reference = item.regarding.map { "（回应" + $0 + "）" } ?? ""
-        let role = item.speaker + (item.parallelID != nil ? " · 同题分别作答" : "")
-        let paths = item.files.map { extraPaths($0, in: item.text).map { "\n" + $0 }.joined() } ?? ""
-        return "【\(role)】\n> "
-          + (reference + item.text + paths).replacingOccurrences(of: "\n", with: "\n> ")
-      }.joined(separator: "\n\n")
+      let known = delivered[target] ?? []
+      let unseen = Set(historyLines.lazy.map(\.id).filter { !known.contains($0) })
+      let history = Self.quotedHistory(historyLines, unseen: unseen, turns: turns)
+      let shared = unseen.union([line.id])
       var body = ""
-      if sharing && delivered[target]?.isEmpty != false {
+      if sharing && known.isEmpty {
         body = "这是我和 GPT、Gemini 的群聊。" + (targets.count == 2 ? "本轮同时问了双方。":"") + "\n"
       }
       if !history.isEmpty {
-        body += "【群聊记录，仅供参考】\n" + history + "\n\n【我】\n"
+        body += "【群聊记录，仅供参考】\n" + history + "\n\n"
       }
+      body += "【第 \(turn) 轮 · 我】\n"
       return Question(
         target: target, marker: String(marker), text: text, body: body + request, shared: shared,
         line: line, parallel: targets.count == 2, images: images)
@@ -122,10 +205,12 @@ struct Discussion: Codable {
     return questions
   }
 
-  mutating func recordChoice(_ model: Participant, prompt: ChoicePrompt, answers: [String]) {
-    let question = DiscussionLine(model.rawValue, prompt.question)
-    let answer = DiscussionLine(
+  mutating func recordChoice(_ model: Participant, prompt: ChoicePrompt, answers: [String], for questionID: UUID) {
+    var question = DiscussionLine(model.rawValue, prompt.question)
+    var answer = DiscussionLine(
       "我", answers.isEmpty ? "已跳过" : answers.joined(separator: "、"), regarding: prompt.question)
+    question.choiceFor = questionID
+    answer.choiceFor = questionID
     lines.append(contentsOf: [question, answer])
     delivered[model, default: []].formUnion([question.id, answer.id])
   }
@@ -135,6 +220,18 @@ struct Discussion: Codable {
   }
 
   mutating func accept(_ question: Question, reply: String, setting: String? = nil, report: RunReport? = nil, files: [URL] = []) {
+    var reply = reply
+    var files = files
+    if let anchor = question.followUpTo {
+      guard let original = lines.first(where: { $0.id == anchor }),
+        original.speaker == question.target.rawValue, original.questionID == question.line.id,
+        original.followUpTo == nil else { return }
+      let previous = [original] + lines.filter { $0.followUpTo == anchor }
+      let known = Set(previous.flatMap { $0.files ?? [] })
+      files.removeAll { known.contains($0) }
+      reply = FollowUp.delta(reply, after: previous)
+      guard !reply.isEmpty || !files.isEmpty else { return }
+    }
     confirm(question)
     for index in lines.indices
     where lines[index].speaker == question.target.peer.rawValue
@@ -147,6 +244,16 @@ struct Discussion: Codable {
     var answer = DiscussionLine(
       question.target.rawValue, reply, regarding: late ? question.line.text : nil,
       parallelID: question.parallel ? question.line.id : nil, setting: setting)
+    if !question.parallel { answer.singleQuestionID = question.line.id }
+    answer.followUpTo = question.followUpTo
+    if question.followUpTo != nil {
+      answer.addedAt = Date()
+      if late {
+        var unread = unreadFollowUps ?? []
+        if !unread.contains(question.line.id) { unread.append(question.line.id) }
+        unreadFollowUps = unread
+      }
+    }
     answer.report = report
     if !files.isEmpty { answer.files = files }
     lines.append(answer)
@@ -289,8 +396,16 @@ extension Pair {
     return snippets.isEmpty ? nil : (root, button, snippets)
   }
 
-  func geminiReply(_ q: Question, room: Room, token: UUID, allowFocus: Bool) throws -> String? {
-    guard let (root, button, snippets) = try geminiResponse(q, manual: allowFocus) else {
+  func geminiReply(_ q: Question, room: Room, token: UUID, allowFocus: Bool, localOnly: Bool = false) throws -> String? {
+    switch NativeGemini.read(conversation, prompt: q.prompt) {
+    case .answer(let text): return text
+    case .edited: throw Fail("Gemini 原问题有改动，请在原对话核对。")
+    case .working(let phase):
+      room.report(phase, for: q.target, token: token)
+      return nil
+    case nil: break
+    }
+    guard !localOnly, let (root, button, snippets) = try geminiResponse(q, manual: allowFocus) else {
       return nil
     }
     // Clipboard copying may require a focused Chromium document. Only borrow
@@ -336,6 +451,13 @@ struct Receipt {
   let questionID: UUID?
 }
 
+// Streaming progress is read by LiveActivity. A phase change should not rewrite the
+// pending dictionary and regroup every question in the transcript.
+@propertyWrapper @Observable final class LivePhase {
+  var wrappedValue: ActivityPhase
+  init(wrappedValue: ActivityPhase) { self.wrappedValue = wrappedValue }
+}
+
 struct Pending {
   var choice: ChoiceWait?
   let question: Question
@@ -345,8 +467,9 @@ struct Pending {
     let duration = start.duration(to: .now).components
     return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
   }
-  var phase: ActivityPhase = .sending
+  @LivePhase var phase: ActivityPhase = .sending
   var paused: String?
+  var resumeFailure: CLIJob.ResumeFailure?
   var setting: String?
 }
 
@@ -399,29 +522,38 @@ struct MentionQuery: Equatable {
   }
 }
 
-final class Room: ObservableObject {
+@Observable final class Room {
   let pair: Pair?
   let independent: IndependentConfig?
   var sessions = [Participant: String]()
   var jobs = [Participant: CLIJob]()
-  @Published var discussion: Discussion
-  @Published var input = "" {
+  var discussion: Discussion
+  var input = "" {
     didSet {
-      if oldValue != input { updateMention() }
+      if oldValue != input {
+        parsed = parse(input)
+        updateMention()
+      }
     }
   }
-  @Published var attachments = [URL]()
-  @Published var loadingFiles = 0
-  @Published var fileProblem = ""
+  var attachments = [URL]()
+  var loadingFiles = 0
+  var fileProblem = ""
   var composing = false
-  @Published var suggestion: MentionQuery?
+  var suggestion: MentionQuery?
   let id: UUID
   var lastActivity = Date()
   var customTitle: String?
 
-  @Published var pending = [Participant: Pending]()
-  @Published var sending = false
-  @Published var notice = ""
+  var followUps = [FollowUp]()
+  var followUpTimer: Timer?
+  var pending = [Participant: Pending]() {
+    didSet {
+      if !followUps.isEmpty && pending.count != oldValue.count { armFollowUps() }
+    }
+  }
+  var sending = false
+  var notice = ""
   var window: NSWindow? { groups.active === self ? groups.window : nil }
 
   init(_ pair: Pair, _ lines: [DiscussionLine]) {
@@ -439,7 +571,7 @@ final class Room: ObservableObject {
     discussion = Discussion([])
   }
   // Only explicit leading mentions count. A model name in a quotation is not a recipient.
-  private var parsed: (recipients: Set<Participant>, body: String) { parse(input) }
+  private var parsed: (recipients: Set<Participant>, body: String) = ([], "")
   private func parse(_ text: String) -> (recipients: Set<Participant>, body: String) {
     var names = Set<Participant>()
     var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -566,7 +698,7 @@ final class Room: ObservableObject {
     DispatchQueue.main.async { [weak self] in
       guard let self, let slot = pending[model], slot.token == token, slot.paused == nil,
         slot.phase != phase else { return }
-      pending[model]?.phase = phase
+      slot.phase = phase
     }
   }
 
@@ -579,7 +711,12 @@ final class Room: ObservableObject {
   }
   func finish(_ q: Question, reply: String, setting: String? = nil, context: ContextSample? = nil, files: [URL] = []) {
     let report = pending[q.target].map { RunReport(seconds: $0.elapsed, context: context) }
+    let count = discussion.lines.count
     discussion.accept(q, reply: reply, setting: setting ?? pending[q.target]?.setting, report: report, files: files)
+    if q.followUpTo != nil {
+      if discussion.lines.count > count { lastActivity = Date() }
+      else { notice = "\(q.target.rawValue) 已检查，暂无新进展。" }
+    }
     pending[q.target] = nil
     groups.save(self)
   }
@@ -648,8 +785,16 @@ final class Room: ObservableObject {
     }
   }
 
+  private var codexTimer: Timer?
+  private var codexWake: Date?
+
   func listen(_ target: Participant, manual: Bool = true) {
     guard pair != nil, var slot = pending[target] else { return }
+    if target == .gpt {
+      codexTimer?.invalidate()
+      codexTimer = nil
+      codexWake = nil
+    }
     let q = slot.question
     slot.token = UUID()
     slot.paused = nil
@@ -661,12 +806,33 @@ final class Room: ObservableObject {
       reader: target == .gpt ? CodexReader() : nil, allowFocus: manual)
   }
 
+  // A hook is just a hint. It cannot supply a message, operate a window, or start another poll loop.
+  func checkCodexUpdate() {
+    guard pair != nil, let slot = pending[.gpt], slot.paused == nil, slot.phase != .sending,
+      !discussion.unconfirmed.contains(slot.question.line.id) else { return }
+    // Move the next read forward. If a read is in flight, apply the hint when it returns.
+    let wake = Date(timeIntervalSinceNow: 0.25)
+    if let timer = codexTimer {
+      timer.fireDate = min(timer.fireDate, wake)
+    } else if codexWake == nil {
+      codexWake = wake
+    }
+  }
+
+  func checkGeminiUpdate() {
+    guard pair != nil, !sending, let slot = pending[.gemini], slot.paused == nil,
+      !discussion.unconfirmed.contains(slot.question.line.id) else { return }
+    poll(slot.question, token: slot.token, start: ProcessInfo.processInfo.systemUptime,
+      delay: 0.25, reader: nil, allowFocus: false, localOnly: true)
+  }
+
   private func poll(
-    _ q: Question, token: UUID, start: Double, delay: Double, reader: CodexReader?, allowFocus: Bool
+    _ q: Question, token: UUID, start: Double, delay: Double, reader: CodexReader?, allowFocus: Bool,
+    localOnly: Bool = false
   ) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, pending[q.target]?.token == token else { return }
-      if q.target == .gemini && (controls.busy || NSApp.modalWindow != nil) {
+    let read = { [weak self] in
+      guard let self, pending[q.target]?.token == token, pending[q.target]?.paused == nil else { return }
+      if !localOnly && q.target == .gemini && (controls.busy || NSApp.modalWindow != nil) {
         poll(q, token: token, start: start, delay: 2, reader: reader, allowFocus: false)
         return
       }
@@ -684,7 +850,7 @@ final class Room: ObservableObject {
             }
             return reply
           }
-          return try source.geminiReply(q, room: self, token: token, allowFocus: allowFocus)
+          return try source.geminiReply(q, room: self, token: token, allowFocus: allowFocus, localOnly: localOnly)
         }
         var codexLabel: String?
         if case .success(.some) = result, let reader {
@@ -693,7 +859,7 @@ final class Room: ObservableObject {
         let setting = codexLabel
         let files = outputs.resolve((try? result.get()) ?? "", room: self.id)
         DispatchQueue.main.async { [weak self] in
-          guard let self, pending[q.target]?.token == token else { return }
+          guard let self, pending[q.target]?.token == token, pending[q.target]?.paused == nil else { return }
           let elapsed = ProcessInfo.processInfo.systemUptime - start
           switch result {
           case .success(let reply)
@@ -702,6 +868,7 @@ final class Room: ObservableObject {
           case .failure(let error):
             pause(q.target, (error as? Fail)?.description ?? "请到原对话检查回复，再重新读取。")
           default:
+            if localOnly { return }
             if elapsed > 180 {
               pause(q.target, "还没收到最终回复，请检查原对话是否需要批准或补充。")
             } else {
@@ -712,6 +879,18 @@ final class Room: ObservableObject {
           }
         }
       }
+    }
+    if reader != nil {
+      let next = Date(timeIntervalSinceNow: delay)
+      let timer = Timer(fire: min(next, codexWake ?? next), interval: 0, repeats: false) { [weak self] _ in
+        self?.codexTimer = nil
+        read()
+      }
+      codexWake = nil
+      codexTimer = timer
+      RunLoop.main.add(timer, forMode: .common)
+    } else {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: read)
     }
   }
 }

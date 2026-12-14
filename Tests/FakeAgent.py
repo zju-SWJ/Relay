@@ -32,18 +32,42 @@ for line in sys.stdin:
     method = request["method"]
     params = request["params"]
     result = {}
-    if method == "model/list":
+    if method == "initialize" and "protocolVersion" in params:
+        result = {"agentCapabilities": {"sessionCapabilities": {"fork": {}}}}
+    elif method == "model/list":
         result = {"data": [{"model": "gpt-test", "displayName": "GPT Test"}]}
     elif method == "thread/resume":
         sid = params["threadId"]
+        if pathlib.Path("writer-busy").exists():
+            emit(id=request["id"], error={"message": f"thread {sid} already has an active writer"})
+            continue
         result = {"thread": {"id": sid}}
+    elif method == "thread/fork":
+        assert params.get("deferGoalContinuation") and params["threadId"] != sid
+        pathlib.Path("fork-parent").write_text(params["threadId"], encoding="utf-8")
+        result = {"thread": {"id": sid}}
+    elif method == "session/fork":
+        pathlib.Path("fork-parent").write_text(params["sessionId"], encoding="utf-8")
+        result = {"sessionId": sid}
     elif method == "session/resume":
         sid = params["sessionId"]
+        if pathlib.Path("writer-busy").exists():
+            emit(id=request["id"], error={"message": "session busy"})
+            continue
         result = {"sessionId": sid}
     elif method == "thread/start":
         result = {"thread": {"id": sid}}
     elif method == "session/new":
         result = {"sessionId": sid}
+    elif method == "thread/turns/list" and pathlib.Path("paired-question").exists():
+        prompt = pathlib.Path("paired-question").read_text(encoding="utf-8")
+        with pathlib.Path("paired-reads").open("a", encoding="utf-8") as log:
+            log.write(sid + "\n")
+        finished = pathlib.Path("release").exists()
+        result = {"data": [{"status": "completed" if finished else "inProgress", "items": [
+            {"type": "userMessage", "content": [{"text": prompt}]},
+            {"type": "agentMessage", "phase": "final_answer", "text": "PAIRED_REPLY"}
+        ]}]}
     elif method == "thread/read":
         result = {"thread": {"id": params["threadId"], "test": sid}}
     elif method == "turn/start":
@@ -91,7 +115,8 @@ for line in sys.stdin:
             if "PERMISSION_STOP" in params["prompt"][0]["text"]:
                 emit(id=request["id"], result={"stopReason": "end_turn"})
                 continue
-        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REPLY"}}
+        text = "REPLY\n\nNEW_GEMINI" if "· 定时跟进】" in params["prompt"][0]["text"] else "REPLY"
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
         emit(method="session/update", params={"sessionId": sid, "update": update})
         wait_for_release()
         result = {"stopReason": "end_turn"}
@@ -144,7 +169,8 @@ for line in sys.stdin:
         emit(method="thread/tokenUsage/updated", params=dict(ids, threadId="wrong",
              tokenUsage=dict(usage, modelContextWindow=123)))
         wait_for_release()
-        item = dict(type="agentMessage", phase="final_answer", text="REPLY")
+        text = "NEW_GPT" if "· 定时跟进】" in params["input"][0]["text"] else "REPLY"
+        item = dict(type="agentMessage", phase="final_answer", text=text)
         if "RETURN_FILES" in params["input"][0]["text"]:
             for tid, name in [(turn, "GPT image.png"), ("wrong", "Gemini.pdf")]:
                 generated = dict(type="imageGeneration", status="completed",

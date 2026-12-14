@@ -3,6 +3,21 @@ import SwiftUI
 
 extension Notification.Name { static let relayFind = Notification.Name("RelayFind") }
 
+// Only cover the title and empty space. Leave window buttons, menus and the editor to AppKit.
+struct TitleDragArea: NSViewRepresentable {
+  final class Surface: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      guard let window, !window.styleMask.contains(.fullScreen) else { return }
+      if event.clickCount == 2 { window.performZoom(nil) }
+      else if event.clickCount == 1 { window.performDrag(with: event) }
+    }
+  }
+  func makeNSView(context: Context) -> Surface { Surface() }
+  func updateNSView(_ nsView: Surface, context: Context) {}
+}
+
 extension GroupHistory {
   func present() {
     if window == nil {
@@ -14,7 +29,8 @@ extension GroupHistory {
       panel.backgroundColor = .textBackgroundColor
       panel.collectionBehavior.insert(.fullScreenPrimary)
       let host = NSHostingView(rootView: Workspace(history: self))
-      host.sizingOptions = [.minSize]
+      host.sizingOptions = []
+      panel.contentMinSize = NSSize(width: 520, height: 510)
       panel.contentView = host
       panel.fitForReading(.discussion)
       panel.commandHandler = { [weak panel, weak self] key in
@@ -29,7 +45,7 @@ extension GroupHistory {
         }
         return true
       }
-      panel.mentionHandler = { [weak self] code in self?.active?.mentionKey(code) ?? false }
+      panel.composingRoom = { [weak self] in self?.active }
       panel.onClose = { [weak self] in
         guard let self else { return true }
         if let active { save(active) }
@@ -65,7 +81,7 @@ extension GroupHistory {
 }
 
 private struct RoomActivity: View {
-  @ObservedObject var room: Room
+  let room: Room
   var body: some View {
     if !room.pending.isEmpty {
       if room.waitingForChoice != nil {
@@ -76,6 +92,9 @@ private struct RoomActivity: View {
         Circle().fill(Color.accentColor).frame(width: 7, height: 7)
           .accessibilityLabel("正在回复").help("正在回复")
       }
+    } else if let next = room.followUps.min(by: { $0.due < $1.due }) {
+      Image(systemName: "alarm").foregroundStyle(.secondary)
+        .help(next.model.rawValue + " · " + next.due.formatted(date: .abbreviated, time: .shortened))
     }
   }
 }
@@ -83,6 +102,7 @@ private struct RoomActivity: View {
 private struct ChatRow<Actions: View>: View {
   let title: String
   var folder: String? = nil
+  var hasUpdate = false
   let selected: Bool
   let room: Room?
   let open: () -> Void
@@ -102,7 +122,9 @@ private struct ChatRow<Actions: View>: View {
               }.font(.system(size: 12)).foregroundStyle(.secondary)
             }
           }.frame(maxWidth: .infinity, alignment: .leading)
-          if let room { RoomActivity(room: room) }
+          if hasUpdate {
+            Image(systemName: "text.badge.plus").foregroundStyle(Color.accentColor).help("有新补充")
+          } else if let room { RoomActivity(room: room) }
         }.padding(.leading, 11).frame(height: folder == nil ? 36 : 53).contentShape(Rectangle())
       }.buttonStyle(.plain).help(title).accessibilityAddTraits(selected ? .isSelected : [])
       if hovering {
@@ -113,7 +135,7 @@ private struct ChatRow<Actions: View>: View {
       }
     }.padding(.trailing, 10)
       .background(
-        Color.primary.opacity(selected ? 0.085 : hovering ? 0.045 : 0),
+        Color.primary.opacity(selected ? 0.055 : hovering ? 0.03 : 0),
         in: RoundedRectangle(cornerRadius: 9)
       )
       .onHover { hovering = $0 }
@@ -127,6 +149,8 @@ struct Workspace: View {
   @AppStorage("stackReplies") private var stackReplies = false
   @State private var hidden = false
   @State private var drawer = false
+  @State private var resizeWidth: CGFloat?
+  @Environment(\.colorScheme) private var scheme
   @State private var collapsed = Set<String>()
   @FocusState private var searching: Bool
   private var key: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -178,7 +202,7 @@ struct Workspace: View {
       }.disabled(!room.pending.isEmpty || room.sending)
     }
   }
-  private func section<Rows: View>(_ title: String, icon: String, @ViewBuilder rows: () -> Rows)
+  private func section<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows)
     -> some View
   {
     let folded = collapsed.contains(title)
@@ -187,12 +211,11 @@ struct Workspace: View {
         if folded { collapsed.remove(title) } else { collapsed.insert(title) }
       } label: {
         HStack(spacing: 9) {
-          Image(systemName: icon).frame(width: 15)
           Text(verbatim: title).lineLimit(1).fontWeight(.medium)
           Spacer()
           Image(systemName: folded ? "chevron.right" : "chevron.down")
             .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-        }.font(.system(size: 14)).foregroundStyle(.secondary)
+        }.font(.system(size: 13)).foregroundStyle(.secondary)
           .frame(height: 31).padding(.horizontal, 9).contentShape(Rectangle())
       }.buttonStyle(.plain)
       if !folded { rows() }
@@ -207,10 +230,10 @@ struct Workspace: View {
       ScrollView {
         LazyVStack(spacing: 16) {
           if !matches.isEmpty {
-            section("最近对话", icon: "clock") {
+            section("最近对话") {
               ForEach(matches) { entry in
                 ChatRow(
-                  title: entry.title, folder: entry.folderLabel,
+                  title: entry.title, folder: entry.folderLabel, hasUpdate: entry.hasUpdate,
                   selected: history.active?.id == entry.id, room: history.rooms[entry.id]
                 ) {
                   open { history.open(entry.id) }
@@ -221,7 +244,7 @@ struct Workspace: View {
             }
           }
           if !matched.isEmpty {
-            section("已配对", icon: "link") {
+            section("已配对") {
               ForEach(matched, id: \.thread) { pair in
                 let current = history.room(for: pair)
                 ChatRow(
@@ -254,8 +277,9 @@ struct Workspace: View {
   private func sidebar(_ narrow: Bool) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text("Relay").font(.system(size: 17, weight: .semibold))
-        Spacer()
+        Text("Relay").font(.system(size: 16, weight: .semibold))
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+          .overlay { TitleDragArea() }
         toggle(narrow)
       }.padding(.leading, 92).padding(.trailing, 14).frame(height: 50)
       Button {
@@ -277,10 +301,9 @@ struct Workspace: View {
           .buttonStyle(.plain).accessibilityLabel("清空搜索")
         }
       }.padding(.horizontal, 9).frame(height: 32)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+        .background(Color.primary.opacity(0.033), in: RoundedRectangle(cornerRadius: 9))
         .padding(.horizontal, 14).padding(.top, 5).padding(.bottom, 8)
       list
-      Divider().padding(.horizontal, 16)
       Button {
         controls.setKeys()
       } label: {
@@ -288,7 +311,8 @@ struct Workspace: View {
           .frame(maxWidth: .infinity, alignment: .leading).frame(height: 52).contentShape(
             Rectangle())
       }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.horizontal, 21)
-    }.frame(width: 260).background(.regularMaterial)
+    }.frame(width: 260)
+      .background(scheme == .dark ? Color(white: 0.115) : Color(white: 0.978))
       .onChange(of: query) { _, value in if !value.isEmpty { collapsed.removeAll() } }
       .onChange(of: searching) { _, value in
         if value { history.active?.suggestion = nil }
@@ -308,11 +332,13 @@ struct Workspace: View {
     HStack(spacing: 12) {
       if !sidebarVisible { toggle(narrow) }
       if let room = history.active, let entry = history.entries[room.id] {
-        Text(verbatim: entry.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-        Label(entry.folderLabel, systemImage: "folder").font(.system(size: 13)).foregroundStyle(
-          .secondary
-        ).lineLimit(1).help(entry.folders.map(\.path).joined(separator: "\n"))
-        Spacer(minLength: 2)
+        HStack(spacing: 10) {
+          Text(verbatim: entry.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+          Label(entry.folderLabel, systemImage: "folder").font(.system(size: 12))
+            .foregroundStyle(.secondary).lineLimit(1)
+            .help(entry.folders.map(\.path).joined(separator: "\n"))
+          Spacer(minLength: 2)
+        }.frame(maxHeight: .infinity).overlay { TitleDragArea() }
         if canSplit { layoutButton }
         Menu {
           actions(entry)
@@ -323,9 +349,9 @@ struct Workspace: View {
       } else if let selected = history.active?.pair,
         let pair = history.pairs.first(where: { $0.sameChats(selected) })
       {
-        Label(pair.displayName, systemImage: "link").font(.system(size: 15, weight: .semibold))
-          .lineLimit(1)
-        Spacer()
+        Label(pair.displayName, systemImage: "link").font(.system(size: 14, weight: .semibold))
+          .lineLimit(1).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+          .overlay { TitleDragArea() }
         if canSplit { layoutButton }
         Menu {
           actions(pair)
@@ -334,7 +360,7 @@ struct Workspace: View {
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("配对选项")
       } else {
-        Spacer()
+        TitleDragArea()
       }
       if !sidebarVisible {
         Button {
@@ -364,20 +390,26 @@ struct Workspace: View {
       HStack(spacing: 0) {
         if visible {
           sidebar(false)
-          Divider()
+          Color.primary.opacity(0.065).frame(width: 1)
         }
         GeometryReader { detail in
-          let canSplit = detail.size.width >= 1040
+          let canSplit = (resizeWidth ?? detail.size.width) >= 1040
           VStack(spacing: 0) {
             header(narrow, sidebarVisible: visible, canSplit: canSplit)
             if history.loading != nil {
               ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let active = history.active {
-              RoomView(room: active, sideBySide: canSplit && !stackReplies).id(active.id)
+              RoomView(room: active, sideBySide: canSplit && !stackReplies, resizing: resizeWidth != nil).id(active.id)
             } else {
               welcome
             }
           }.background(Color(nsColor: .textBackgroundColor))
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { event in
+              if event.object as? NSWindow === history.window { resizeWidth = detail.size.width }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { event in
+              if event.object as? NSWindow === history.window { resizeWidth = nil }
+            }
         }
       }
       .overlay(alignment: .leading) {

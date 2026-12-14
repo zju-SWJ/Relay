@@ -1,0 +1,236 @@
+import SwiftUI
+import SwiftMath
+import Textual
+
+final class Formula {
+  let image: NSImage
+  let descent: CGFloat
+
+  private static let cache: NSCache<NSString, Formula> = {
+    let cache = NSCache<NSString, Formula>()
+    cache.countLimit = 256
+    cache.totalCostLimit = 12 * 1024 * 1024
+    return cache
+  }()
+
+  private init(image: NSImage, descent: CGFloat) {
+    self.image = image
+    self.descent = descent
+  }
+
+  static func isDisplay(_ raw: String) -> Bool {
+    raw.hasPrefix("$$") || raw.hasPrefix("\\[")
+  }
+
+  static func render(_ raw: String, size: CGFloat) -> Formula? {
+    let key = "\(size):\(raw)" as NSString
+    if let hit = cache.object(forKey: key) { return hit }
+    let display = isDisplay(raw)
+    let n = raw.hasPrefix("$") && !display ? 1 : 2
+    let latex = String(raw.dropFirst(n).dropLast(n)).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !latex.isEmpty else { return nil }
+    var math = MathImage(latex: latex, fontSize: size, textColor: .black, labelMode: display ? .display : .text)
+    let (error, image, layout) = math.asImage()
+    guard error == nil, let image, let layout, image.size.width > 0, image.size.height > 0 else { return nil }
+    let result = Formula(image: image, descent: layout.descent)
+    cache.setObject(result, forKey: key, cost: Int(image.size.width * image.size.height * 16))
+    return result
+  }
+
+  var template: Image { Image(nsImage: image).renderingMode(.template) }
+}
+
+private struct Equation: Attachment {
+  let description: String
+  let image: Image
+  let size: CGSize
+  let descent: CGFloat
+  init?(_ raw: String) {
+    guard let formula = Formula.render(raw, size: 16) else { return nil }
+    description = raw
+    image = formula.template
+    size = formula.image.size
+    descent = formula.descent
+  }
+
+  var selectionStyle: AttachmentSelectionStyle { .text }
+  var body: some View { image }
+  func baselineOffset(in _: TextEnvironmentValues) -> CGFloat { -descent }
+  func sizeThatFits(_: ProposedViewSize, in _: TextEnvironmentValues) -> CGSize { size }
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.description == rhs.description }
+  func hash(into hasher: inout Hasher) { hasher.combine(description) }
+}
+
+// Protect TeX before Markdown consumes backslashes, underscores and table separators.
+// Only bridge delimiters. SwiftMath handles the complete expression or it stays literal.
+struct ReplyMarkdown {
+  enum Part {
+    case markdown(String, Inline)
+    case display(String, Formula)
+  }
+  let parts: [Part]
+
+  private static let tokens = try! NSRegularExpression(pattern:
+    #"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\z)|(`+)[^`\n]*?\2|(?<!\\)(\$\$.+?\$\$|\$(?![\s$])[^\n$]+?(?<![\s，。、：；！？])\$(?![\d\\])|\\\(.+?\\\)|\\\[.+?\\\])"#)
+  private static let strong = try! NSRegularExpression(pattern: #"(?<![\\*])\*\*(?!\s|\*)([^\n]*?\S)\*\*(?!\*)"#)
+
+  init(_ input: String) {
+    var parts = [Part]()
+    let source = input as NSString
+    var equations = [Unicode.Scalar: String]()
+    var next = 0xF0000
+    let used = Set(input.unicodeScalars.filter { $0.value >= next })
+    let adjustBold = input.contains("**") && !input.contains("\u{200A}")
+    func prose(_ s: String) -> String {
+      // CommonMark treats stars next to CJK punctuation as literal. Preserve empty table cells.
+      let text = adjustBold ? Self.strong.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
+        withTemplate: "\u{200A}**$1**\u{200A}") : s
+      guard text.contains("|") else { return text }
+      return text.replacingOccurrences(of: #"(?<=\|)[ \t]*(?=\|)"#, with: "\u{200B}", options: .regularExpression)
+    }
+    var start = 0
+    var result = ""
+    func flush() {
+      if !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        parts.append(.markdown(result, Inline(equations: equations, adjustBold: adjustBold)))
+      }
+      equations = [:]
+      result = ""
+    }
+    for match in Self.tokens.matches(in: input, range: NSRange(location: 0, length: source.length)) {
+      result += prose(source.substring(with: NSRange(location: start, length: match.range.location - start)))
+      let raw = source.substring(with: match.range)
+      start = NSMaxRange(match.range)
+      guard match.range(at: 3).location != NSNotFound else { result += raw; continue }
+      while let scalar = Unicode.Scalar(next), used.contains(scalar) { next += 1 }
+      guard let key = Unicode.Scalar(next) else { result += raw; continue }
+      next += 1
+      let standalone = Formula.isDisplay(raw)
+        && (match.range.location == 0 || source.character(at: match.range.location - 1) == 10)
+        && (start == source.length || source.character(at: start) == 10)
+      if standalone, let formula = Formula.render(raw, size: 19) {
+        flush()
+        parts.append(.display(raw, formula))
+      } else {
+        equations[key] = raw
+        result.unicodeScalars.append(key)
+      }
+    }
+    result += prose(source.substring(from: start))
+    flush()
+    self.parts = parts
+  }
+
+  struct Inline: MarkupParser {
+    let equations: [Unicode.Scalar: String]
+    let adjustBold: Bool
+
+    func attributedString(for input: String) -> AttributedString {
+      let parser = AttributedStringMarkdownParser.markdown()
+      var parsed = (try? parser.attributedString(for: input)) ?? AttributedString(input)
+      // Relay previews local attachments separately. Do not load remote images.
+      parsed.imageURL = nil
+      guard adjustBold || !equations.isEmpty else { return parsed }
+      // Keep the source indices valid while replacing attachments.
+      var output = AttributedString()
+      var start = parsed.startIndex
+      for i in parsed.unicodeScalars.indices {
+        let scalar = parsed.unicodeScalars[i]
+        guard equations[scalar] != nil || (adjustBold && scalar == "\u{200A}") else { continue }
+        output.append(AttributedString(parsed[start..<i]))
+        start = parsed.unicodeScalars.index(after: i)
+        guard let item = equations[scalar] else { continue }
+        let range = i..<start
+        var attributes = parsed[range].runs.first!.attributes
+        let isCode = attributes.inlinePresentationIntent?.contains(.code) == true ||
+          attributes.presentationIntent?.components.contains {
+            if case .codeBlock = $0.kind { return true }
+            return false
+          } == true
+        if !isCode, let math = Equation(item) {
+          attributes.textual.attachment = AnyAttachment(math)
+          output.append(AttributedString("\u{FFFC}", attributes: attributes))
+        } else {
+          output.append(AttributedString(item, attributes: attributes))
+        }
+      }
+      output.append(AttributedString(parsed[start...]))
+      return output
+    }
+  }
+}
+
+private struct ReplyParagraph: StructuredText.ParagraphStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .textual.lineSpacing(.fontScaled(0.32))
+      .textual.blockSpacing(.fontScaled(top: 0.95))
+  }
+}
+
+private struct ReplyHeading: StructuredText.HeadingStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .textual.fontScale([1.4, 1.25, 1.125, 1, 1, 1][configuration.headingLevel-1])
+      .fontWeight(.semibold)
+      .textual.blockSpacing(.fontScaled(top: 1.25, bottom: 0.65))
+  }
+}
+
+private struct ReplyCell: StructuredText.TableCellStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.font(.system(size: 14, weight: configuration.row == 0 ? .semibold : .regular))
+      .monospacedDigit().lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+      .frame(minWidth: 40, alignment: .leading).padding(7)
+  }
+}
+
+private struct ReplyTable: StructuredText.TableStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    Overflow { state in
+      configuration.label
+        .textual.tableOverlay { layout in
+          Canvas { context, _ in
+            for i in layout.rowIndices {
+              let row = layout.rowBounds(i)
+              let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
+              context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
+            }
+          }
+        }
+        .fixedSize(horizontal: false, vertical: true).frame(idealWidth: state.containerWidth)
+    }.textual.tableCellSpacing(horizontal: 1, vertical: 1).textual.blockSpacing(.fontScaled(top: 1, bottom: 1))
+  }
+}
+
+struct ResponseBody: View, Equatable {
+  let text: String
+  var body: some View {
+    let parts = ReplyMarkdown(text).parts
+    VStack(alignment: .leading, spacing: 14) {
+      ForEach(parts.indices, id: \.self) { i in
+        switch parts[i] {
+        case let .markdown(markup, parser):
+          StructuredText(markup, parser: parser).id(text)
+        case let .display(raw, formula):
+          Overflow { state in
+            formula.template.frame(minWidth: state.containerWidth).accessibilityLabel(raw)
+          }
+        }
+      }
+    }
+      .textual.paragraphStyle(ReplyParagraph())
+      .textual.headingStyle(ReplyHeading())
+      .textual.blockQuoteStyle(.gitHub)
+      .textual.tableCellStyle(ReplyCell())
+      .textual.tableStyle(ReplyTable())
+      .textual.textSelection(.enabled)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contextMenu {
+        Button("复制回答原文") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(text, forType: .string)
+        }
+      }
+  }
+}

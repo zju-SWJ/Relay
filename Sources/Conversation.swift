@@ -2,6 +2,14 @@ import AppKit
 import UniformTypeIdentifiers
 import SwiftUI
 
+private let singleColumnWidth: CGFloat = 892
+
+private extension View {
+  func conversationWidth(sideBySide: Bool) -> some View {
+    frame(maxWidth: sideBySide ? 1740 : singleColumnWidth).padding(.horizontal, 40)
+  }
+}
+
 struct Face: View {
   let model: Participant
   var size: CGFloat = 21
@@ -31,45 +39,9 @@ struct Face: View {
   }
 }
 
-struct ResponseBody: View, Equatable {
-  let text: String
-  private var formatted: Text {
-    var code = false
-    var body = AttributedString()
-    for raw in text.components(separatedBy: "\n") {
-      if raw.hasPrefix("```") {
-        code.toggle()
-        continue
-      }
-      if !body.characters.isEmpty { body.append(AttributedString("\n")) }
-      if code {
-        var line = AttributedString(raw)
-        line.font = .system(size: 13, design: .monospaced)
-        body.append(line)
-        continue
-      }
-      let heading = ["### ", "## ", "# "].first(where: { raw.hasPrefix($0) })
-      let source =
-        heading.map { String(raw.dropFirst($0.count)) }
-        ?? (raw.hasPrefix("- ") ? "•  " + raw.dropFirst(2) : raw)
-      var line =
-        (try? AttributedString(
-          markdown: source,
-          options: .init(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)
-      if heading != nil { line.font = .system(size: 16, weight: .semibold) }
-      body.append(line)
-    }
-    return Text(body)
-  }
-  var body: some View {
-    formatted.lineSpacing(6).textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-  }
-}
-
 private struct ReceiptButton: View {
   let receipt: Receipt
+  let supplement: Bool
   let room: Room
   @State private var showing = false
   private var name: String { receipt.target.rawValue }
@@ -77,6 +49,9 @@ private struct ReceiptButton: View {
     receipt.confirmed ? "\(name) 已收到" : "尚未确认 \(name) 收到"
   }
   private var detail: String {
+    if supplement {
+      return receipt.confirmed ? "\(name) 已回复带有最新补充的提问。" : "尚未确认 \(name) 收到最新补充。已送达的正文不会重复发送。"
+    }
     if receipt.confirmed { return "\(name) 已回复包含这条消息全文的提问。" }
     if receipt.questionID != nil { return "提问中附有全文，尚未收到对应回复。" }
     if !room.discussion.sharing { return "共享已关闭。重新开启后，下次问 \(name) 时会附上这条回复。" }
@@ -114,25 +89,34 @@ private struct ReceiptButton: View {
   }
 }
 
-private struct SeparateGlyph: View {
+private struct SharingGlyph: View, Animatable {
+  var progress: CGFloat
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
   var body: some View {
-    VStack(spacing: 1.5) {
-      Path { hat in
-        hat.move(to: CGPoint(x: 4, y: 7))
-        hat.addLine(to: CGPoint(x: 6, y: 1))
-        hat.addQuadCurve(to: CGPoint(x: 8, y: 0.2), control: CGPoint(x: 6.5, y: -0.4))
-        hat.addQuadCurve(to: CGPoint(x: 14, y: 0.2), control: CGPoint(x: 11, y: 1.5))
-        hat.addQuadCurve(to: CGPoint(x: 16, y: 1), control: CGPoint(x: 15.5, y: -0.4))
-        hat.addLine(to: CGPoint(x: 18, y: 7))
-        hat.closeSubpath()
-      }.fill().frame(width: 22, height: 7)
-      Capsule().frame(width: 22, height: 1.5)
-      HStack(spacing: 0) {
-        Circle().strokeBorder(lineWidth: 1.5)
-        Rectangle().frame(width: 2.5, height: 1.5)
-        Circle().strokeBorder(lineWidth: 1.5)
-      }.frame(width: 17.5, height: 7.5)
-    }.fixedSize()
+    Canvas { context, size in
+      let ink = Color.primary.opacity(0.62).resolve(in: context.environment).cgColor
+      context.withCGContext { cg in
+        cg.translateBy(x: size.width / 2, y: size.height / 2)
+        let scale = size.width / 86
+        cg.scaleBy(x: scale, y: scale)
+        RelayMark.draw(in: cg, progress: progress, tint: progress < 0.5 ? ink : nil, compact: true)
+      }
+    }.frame(width: 32, height: 32).accessibilityHidden(true)
+  }
+}
+
+private struct ComposerButtonStyle: ButtonStyle {
+  @State private var hovering = false
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.frame(width: 46, height: 46)
+      .background(Color.primary.opacity(configuration.isPressed ? 0.10 : (hovering ? 0.05 : 0)), in: Circle())
+      .overlay(Circle().strokeBorder(Color.primary.opacity(0.11)))
+      .contentShape(Circle())
+      .onHover { hovering = $0 }
   }
 }
 
@@ -149,6 +133,27 @@ extension View {
   }
 }
 
+struct ReplyHeader: View {
+  let model: Participant
+  let setting: String?
+  var regarding: String?
+  var body: some View {
+    HStack(spacing: 9) {
+      Face(model: model)
+      Text(model.rawValue).font(.system(size: 15, weight: .semibold))
+      if let setting {
+        Text(setting).font(.system(size: 13)).foregroundStyle(.secondary)
+          .lineLimit(1).help("本轮读取到的模型配置 · " + setting)
+      }
+      if let regarding {
+        Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(.secondary)
+        Text(regarding).lineLimit(1).font(.callout).foregroundStyle(.secondary).help(regarding)
+      }
+      Spacer(minLength: 0)
+    }
+  }
+}
+
 struct RoomLine: View {
   let files: [URL]
   let speaker: String
@@ -160,21 +165,9 @@ struct RoomLine: View {
   var body: some View {
     if let model = Participant(rawValue: speaker) {
       VStack(alignment: .leading, spacing: 10) {
-        HStack(spacing: 9) {
-          Face(model: model)
-          Text(speaker).font(.system(size: 16, weight: .semibold))
-          if let setting {
-            Text(setting).font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
-              .lineLimit(1).help("本轮读取到的模型配置 · " + setting)
-          }
-          if let regarding {
-            Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(.secondary)
-            Text(regarding).lineLimit(1).font(.callout).foregroundStyle(.secondary).help(regarding)
-          }
-          Spacer(minLength: 0)
-        }
+        ReplyHeader(model: model, setting: setting, regarding: regarding)
         if !text.isEmpty {
-          ResponseBody(text: text).equatable().frame(maxWidth: 892, alignment: .leading)
+          ResponseBody(text: text).equatable().frame(maxWidth: singleColumnWidth, alignment: .leading)
         }
         if !files.isEmpty { AttachmentStrip(files: files, reply: true) }
       }.frame(maxWidth: .infinity, alignment: .leading)
@@ -189,36 +182,416 @@ struct RoomLine: View {
   }
 }
 
-// Keep the original timeline for delivery. Only group adjacent sibling answers for display.
+// Only the view groups by question. History and receipts keep their arrival order.
 struct ResponseGroup: Identifiable {
-  let first: DiscussionLine
+  enum ID: Hashable {
+    case message(UUID), replies(UUID)
+  }
+  let id: ID
+  var separate = false
+  var first: DiscussionLine?
   var second: DiscussionLine?
-  var id: UUID { first.id }
+  var additions = [Participant: [DiscussionLine]]()
+  var waiting = [Participant: Pending]()
   func answer(_ model: Participant) -> DiscussionLine? {
-    if first.speaker == model.rawValue { return first }
+    if first?.speaker == model.rawValue { return first }
     return second?.speaker == model.rawValue ? second : nil
   }
-  static func make(_ lines: [DiscussionLine]) -> [ResponseGroup] {
-    var rows = [ResponseGroup]()
+  var models: [Participant] {
+    Participant.allCases.filter { answer($0) != nil || waiting[$0] != nil }
+  }
+
+  // Bound the initial render by both row count and text volume. Keep a question
+  // with its answers even when a single response exceeds the page budget.
+  static func pageStart(_ rows: [Self], before end: Int) -> Int {
+    var i = end
+    var bytes = 0
+    while i > 0 && end - i < 24 && bytes < 12_000 {
+      i -= 1
+      let group = rows[i]
+      bytes += (group.first?.text.utf8.count ?? 0) + (group.second?.text.utf8.count ?? 0)
+      for line in group.additions.values.joined() { bytes += line.text.utf8.count }
+    }
+    if i < end, case let .replies(id) = rows[i].id {
+      while i > 0 && rows[i].id != .message(id) { i -= 1 }
+    }
+    return i
+  }
+
+  static func make(_ lines: [DiscussionLine], pending: [Participant: Pending] = [:]) -> [Self] {
+    var replies = [UUID: Self]()
+    let questions = Set(lines.lazy.filter { $0.speaker == "我" }.map(\.id))
+    var timeline = [DiscussionLine]()
     for line in lines {
-      if let common = line.parallelID, rows.last?.first.parallelID == common {
-        rows[rows.count - 1].second = line
-      } else {
-        rows.append(ResponseGroup(first: line))
+      guard let id = line.questionID, questions.contains(id) else {
+        timeline.append(line)
+        continue
       }
+      if let anchor = line.followUpTo, let model = Participant(rawValue: line.speaker),
+        replies[id]?.answer(model)?.id == anchor {
+        replies[id]?.additions[model, default: []].append(line)
+      } else if replies[id] == nil {
+        replies[id] = Self(id: .replies(id), first: line)
+      } else {
+        replies[id]?.second = line
+      }
+    }
+    for (model, slot) in pending {
+      let id = slot.question.line.id
+      if replies[id]?.answer(model) == nil || slot.question.followUpTo != nil {
+        replies[id, default: Self(id: .replies(id))].waiting[model] = slot
+      }
+    }
+
+    var rows = [Self]()
+    var i = 0
+    while i < timeline.count {
+      let line = timeline[i]
+      rows.append(Self(id: .message(line.id), first: line))
+      i += 1
+      guard var group = replies[line.id] else { continue }
+      // Only a clarification and the user's choice belong before the answer.
+      // A later import from a paired client must stay after it.
+      while i + 1 < timeline.count, timeline[i].speaker != "我",
+        timeline[i + 1].speaker == "我", timeline[i + 1].regarding == timeline[i].text
+      {
+        for item in timeline[i...i + 1] { rows.append(Self(id: .message(item.id), first: item)) }
+        i += 2
+      }
+      group.separate = line.sharingAtSend == false
+      rows.append(group)
     }
     return rows
   }
 }
 
-struct RoomView: View {
-  @ObservedObject var room: Room
+private struct ReplyDivider: View {
+  let separate: Bool
+  let vertical: Bool
+  var body: some View {
+    let thickness: CGFloat = separate ? 7 : 1
+    Group {
+      if separate {
+        Canvas { context, size in
+          let length = vertical ? size.height : size.width
+          var bricks = Path()
+          for i in 0..<Int(ceil(length / 6)) {
+            let offset: CGFloat = i.isMultiple(of: 2) ? 2 : 5
+            for (start, end) in [(0.0, offset - 0.42), (offset + 0.42, thickness)] {
+              let brick = CGRect(x: start, y: CGFloat(i) * 6, width: end - start, height: 4.7)
+              let rect = vertical ? brick : CGRect(x: brick.minY, y: brick.minX, width: brick.height, height: brick.width)
+              bricks.addRoundedRect(in: rect, cornerSize: CGSize(width: 0.8, height: 0.8))
+            }
+          }
+          context.fill(bricks, with: .color(.primary.opacity(0.085)))
+        }.clipped().accessibilityLabel("分别问")
+      } else {
+        Rectangle().fill(Color.primary.opacity(0.09)).accessibilityHidden(true)
+      }
+    }.frame(width: vertical ? thickness : nil, height: vertical ? nil : thickness)
+      .allowsHitTesting(false)
+  }
+}
+
+// A temporary in-memory preview keeps AppKit from laying out offscreen tables and
+// text selections at every drag step. Keep the same hosting view and scroll state.
+private struct TranscriptViewport: NSViewRepresentable {
+  let resizing: Bool
+  let content: RoomTranscript
+
+  final class Viewport: NSView {
+    let host: NSHostingView<RoomTranscript>
+    private var preview: NSImageView?
+    var resizing = false {
+      didSet {
+        guard resizing != oldValue else { return }
+        if resizing, !host.bounds.isEmpty,
+          let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+          host.cacheDisplay(in: host.bounds, to: bitmap)
+          let image = NSImage(size: host.bounds.size)
+          image.addRepresentation(bitmap)
+          let replica = NSImageView(frame: host.frame)
+          replica.image = image
+          replica.imageScaling = .scaleProportionallyUpOrDown
+          replica.imageAlignment = .alignTop
+          replica.autoresizingMask = [.width, .height]
+          addSubview(replica)
+          preview = replica
+          host.removeFromSuperview()
+        } else {
+          if host.superview == nil {
+            host.frame = bounds
+            addSubview(host)
+          }
+          preview?.removeFromSuperview()
+          preview = nil
+        }
+      }
+    }
+    override var isFlipped: Bool { true }
+    init(_ root: RoomTranscript) {
+      host = NSHostingView(rootView: root)
+      super.init(frame: .zero)
+      host.sizingOptions = []
+      clipsToBounds = true
+      addSubview(host)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layout() {
+      super.layout()
+      if !resizing || host.frame.isEmpty { host.frame = bounds }
+    }
+  }
+
+  func makeNSView(context: Context) -> Viewport { Viewport(content) }
+  func updateNSView(_ view: Viewport, context: Context) {
+    if view.host.rootView.sideBySide != content.sideBySide || view.host.rootView.room !== content.room {
+      view.host.rootView = content
+    }
+    view.resizing = resizing
+  }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: Viewport, context: Context) -> CGSize? {
+    proposal.replacingUnspecifiedDimensions()
+  }
+}
+
+private struct RoomTranscript: View {
+  let room: Room
   let sideBySide: Bool
-  @State private var position = ScrollPosition(idType: UUID.self)
-  @State private var dropping = false
-  @FocusState var editing: Bool
+  var body: some View {
+    // Scroll position and paging change more often than the underlying conversation.
+    TranscriptRows(room: room, sideBySide: sideBySide,
+      rows: ResponseGroup.make(room.discussion.lines, pending: room.pending))
+  }
+}
+
+// During a width change AppKit can finish reflowing the document after SwiftUI
+// applies its bottom anchor. Correct the final offset only when already following.
+private struct BottomAnchor: NSViewRepresentable {
+  let enabled: Bool
+  final class Anchor: NSView {
+    var enabled = false
+    override func setFrameSize(_ newSize: NSSize) {
+      let changed = frame.size != newSize
+      super.setFrameSize(newSize)
+      guard changed && enabled else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, enabled, frame.size == newSize, let scroll = enclosingScrollView,
+          let document = scroll.documentView, document.isFlipped else { return }
+        let clip = scroll.contentView
+        let bottom = document.bounds.maxY - clip.bounds.height
+        if bottom > clip.bounds.minY + 1 {
+          clip.scroll(to: NSPoint(x: clip.bounds.minX, y: bottom))
+          scroll.reflectScrolledClipView(clip)
+        }
+      }
+    }
+  }
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+  func updateNSView(_ view: Anchor, context: Context) { view.enabled = enabled }
+}
+
+private struct TranscriptRows: View {
+  let room: Room
+  let sideBySide: Bool
+  let rows: [ResponseGroup]
+  @State private var position = ScrollPosition(idType: ResponseGroup.ID.self)
   @State private var following = true
   @State private var scrolling = false
+  @State private var historyStart: Int?
+
+  @ViewBuilder private func footer(_ line: DiscussionLine?, latest: DiscussionLine? = nil) -> some View {
+    if let line, line.report != nil || room.receipt(for: line) != nil {
+      HStack {
+        if let report = latest?.report ?? line.report {
+          ReplyTime(report: report, room: room, line: line, supplement: latest != nil)
+        }
+        Spacer(minLength: 24)
+        if let receipt = room.receipt(for: latest ?? line) {
+          ReceiptButton(receipt: receipt, supplement: latest != nil, room: room)
+        }
+      }.frame(height: 26)
+    } else {
+      Color.clear.frame(height: 0)
+    }
+  }
+  private func row(_ line: DiscussionLine, inColumn: Bool = false) -> some View {
+    VStack(alignment: .trailing, spacing: 4) {
+      if line.speaker == "我", let files = line.files, !files.isEmpty {
+        AttachmentStrip(files: files, independent: line.text.isEmpty && line.sharingAtSend == false)
+          .frame(maxWidth: singleColumnWidth).frame(maxWidth: .infinity, alignment: .trailing)
+      }
+      if !line.text.isEmpty || line.speaker != "我" {
+        RoomLine(
+          files: line.files ?? [],
+          speaker: line.speaker, text: line.text, regarding: line.regarding, setting: line.setting,
+          independent: line.sharingAtSend == false
+        ).frame(
+          maxWidth: line.speaker == "我" ? singleColumnWidth : .infinity, alignment: .trailing
+        ).frame(maxWidth: .infinity, alignment: .trailing)
+      }
+      if !inColumn && line.speaker != "我" {
+        footer(line).padding(.top, 6)
+      }
+      if room.discussion.unconfirmed.contains(line.id) && !room.sending
+        && !room.pending.values.contains(where: {
+          $0.question.line.id == line.id && $0.paused == nil
+        })
+      {
+        Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup, split: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      let updates = group.additions[model] ?? []
+      if let answer = group.answer(model) {
+        row(answer, inColumn: true)
+        ForEach(updates) { update in
+          if let date = update.addedAt {
+            Text("补充 · " + date.formatted(date: .abbreviated, time: .shortened))
+              .font(.caption).foregroundStyle(.secondary)
+          }
+          if !update.text.isEmpty {
+            ResponseBody(text: update.text).equatable().frame(maxWidth: singleColumnWidth, alignment: .leading)
+          }
+          if let files = update.files { AttachmentStrip(files: files, reply: true) }
+        }
+      }
+      if let slot = group.waiting[model] { LiveActivity(room: room, model: model, slot: slot) }
+      if !split { footer(group.answer(model), latest: updates.last) }
+    }
+  }
+  @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
+    let models = group.models
+    if case .message = group.id, let line = group.first {
+      row(line)
+    } else if sideBySide && models.count == 2 {
+      VStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 64) {
+          ForEach(models, id: \.self) { model in
+            column(model, group: group, split: true).frame(minWidth: 0, maxWidth: .infinity)
+          }
+        }
+        if group.first != nil {
+          HStack(spacing: 64) {
+            ForEach(models, id: \.self) { model in
+              footer(group.answer(model), latest: group.additions[model]?.last).frame(minWidth: 0, maxWidth: .infinity)
+            }
+          }
+        }
+      }.overlay { ReplyDivider(separate: group.separate, vertical: true) }
+    } else {
+      VStack(alignment: .leading, spacing: 20) {
+        ForEach(models, id: \.self) { model in
+          if model != models.first { ReplyDivider(separate: group.separate, vertical: false) }
+          column(model, group: group, split: false)
+        }
+      }
+    }
+  }
+  private func earlier(_ start: Int) {
+    guard start > 0, start < rows.count else { return }
+    following = false
+    historyStart = ResponseGroup.pageStart(rows, before: start)
+    position.scrollTo(id: rows[start].id, anchor: .top)
+  }
+  private var transcript: some View {
+    let start = min(historyStart ?? ResponseGroup.pageStart(rows, before: rows.count), rows.count)
+    return ScrollView {
+      VStack(spacing: 34) {
+        if start > 0 {
+          Button("显示更早的消息") { earlier(start) }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+        ForEach(rows.dropFirst(start)) { group in
+          replies(group).id(group.id)
+        }
+      }.scrollTargetLayout().font(.system(size: 15))
+        .conversationWidth(sideBySide: sideBySide)
+        .padding(.top, 24).padding(.bottom, 35)
+        .frame(maxWidth: .infinity)
+        .background { BottomAnchor(enabled: following && !scrolling).allowsHitTesting(false) }
+    }.defaultScrollAnchor(.bottom, for: .initialOffset)
+      .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
+      .scrollPosition($position)
+      .onAppear { if historyStart == nil { historyStart = start } }
+      .onScrollGeometryChange(for: Bool.self) { geo in
+        geo.visibleRect.minY <= 0 && geo.visibleRect.height > 0
+      } action: { _, atTop in
+        guard atTop, start > 0, !following else { return }
+        earlier(start)
+      }
+      .onScrollPhaseChange { _, phase, context in
+        scrolling = phase == .interacting || phase == .decelerating
+        if scrolling || phase == .idle && context.geometry.contentSize.height - context.geometry.visibleRect.maxY <= 4 {
+          following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY <= 4
+        }
+      }
+      .onScrollGeometryChange(for: Bool.self) { geo in
+        geo.contentSize.height - geo.visibleRect.maxY <= 4
+      } action: { _, atEnd in
+        if scrolling || atEnd { following = atEnd }
+      }
+      .overlay(alignment: .bottom) {
+        if !following {
+          Button {
+            following = true
+            position.scrollTo(edge: .bottom)
+          } label: {
+            Image(systemName: "arrow.down").frame(width: 30, height: 30)
+              .background(.regularMaterial, in: Circle()).shadow(
+                color: .black.opacity(0.12), radius: 4, y: 1)
+          }.buttonStyle(.plain).padding(.bottom, 8).help("回到最新消息")
+        }
+      }
+      .onChange(of: room.discussion.lines.last?.id) { _, new in
+        guard new != nil, let line = room.discussion.lines.last else { return }
+        if line.followUpTo != nil && line.regarding != nil { return }
+        if line.speaker == "我" && line.regarding == nil {
+          following = true
+          historyStart = ResponseGroup.pageStart(rows, before: rows.count)
+        }
+        if following { position.scrollTo(edge: .bottom) }
+      }
+  }
+  private func dismissUpdate(_ id: UUID) {
+    room.discussion.unreadFollowUps?.removeAll { $0 == id }
+    groups.save(room)
+  }
+  var body: some View {
+    VStack(spacing: 0) {
+      transcript
+      updates
+    }
+  }
+  @ViewBuilder private var updates: some View {
+    if let id = room.discussion.unreadFollowUps?.first {
+      HStack {
+        Button("查看原回答的新补充") {
+          following = false
+          let target = ResponseGroup.ID.replies(id)
+          if let index = rows.firstIndex(where: { $0.id == target }) {
+            historyStart = min(historyStart ?? 0, max(0, index - 1))
+          }
+          position.scrollTo(id: target, anchor: .bottom)
+          dismissUpdate(id)
+        }.buttonStyle(.link)
+        Button { dismissUpdate(id) } label: { Image(systemName: "xmark") }
+          .buttonStyle(.plain).accessibilityLabel("忽略补充提示")
+      }.font(.callout)
+    }
+  }
+}
+
+struct RoomView: View {
+  @Bindable var room: Room
+  let sideBySide: Bool
+  let resizing: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var dropping = false
+  @State private var scrollerStyle = NSScroller.preferredScrollerStyle
+  @FocusState var editing: Bool
   private var paper: Color { Color(nsColor: .textBackgroundColor) }
   private var empty: some View {
     VStack(spacing: 16) {
@@ -245,180 +618,7 @@ struct RoomView: View {
 
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
-  @ViewBuilder private func footer(_ line: DiscussionLine?) -> some View {
-    if let line, line.report != nil || room.receipt(for: line) != nil {
-      HStack {
-        if let report = line.report { ReplyTime(report: report) }
-        Spacer(minLength: 24)
-        if let receipt = room.receipt(for: line) { ReceiptButton(receipt: receipt, room: room) }
-      }.frame(height: 26)
-    } else {
-      Color.clear.frame(height: 0)
-    }
-  }
-  private func row(_ line: DiscussionLine, inColumn: Bool = false) -> some View {
-    VStack(alignment: .trailing, spacing: 4) {
-      if line.speaker == "我", let files = line.files, !files.isEmpty {
-        AttachmentStrip(files: files, independent: line.text.isEmpty && line.sharingAtSend == false)
-          .frame(maxWidth: 892).frame(maxWidth: .infinity, alignment: .trailing)
-      }
-      if !line.text.isEmpty || line.speaker != "我" {
-        RoomLine(
-          files: line.files ?? [],
-          speaker: line.speaker, text: line.text, regarding: line.regarding, setting: line.setting,
-          independent: line.sharingAtSend == false
-        ).frame(
-          maxWidth: line.speaker == "我" ? 892 : .infinity, alignment: .trailing
-        ).frame(maxWidth: .infinity, alignment: .trailing)
-      }
-      if !inColumn && line.speaker != "我" {
-        footer(line).padding(.top, 6)
-      }
-      if room.discussion.unconfirmed.contains(line.id) && !room.sending
-        && !room.pending.values.contains(where: {
-          $0.question.line.id == line.id && $0.paused == nil
-        })
-      {
-        Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
-      }
-    }
-  }
-  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup) -> some View {
-    if let answer = group.answer(model) {
-      row(answer, inColumn: true)
-    } else if let slot = room.pending[model], slot.question.line.id == group.first.parallelID {
-      HStack(spacing: 9) {
-        Face(model: model)
-        Text(model.rawValue).font(.system(size: 16, weight: .semibold))
-        Group {
-          if slot.paused != nil { Text("已暂停") }
-          else if let choice = slot.choice { Text(choice.prompt.permission == nil ? "等你选择" : "等你授权") }
-          else { Text(slot.phase.rawValue) }
-        }.font(.callout).foregroundStyle(.secondary)
-        Spacer()
-      }
-    } else {
-      Color.clear.frame(height: 1)
-    }
-  }
-  @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
-    if sideBySide && group.first.parallelID != nil {
-      VStack(spacing: 10) {
-        HStack(alignment: .top, spacing: 64) {
-          column(.gpt, group: group).frame(minWidth: 0, maxWidth: .infinity)
-          column(.gemini, group: group).frame(minWidth: 0, maxWidth: .infinity)
-        }
-        HStack(spacing: 64) {
-          footer(group.answer(.gpt)).frame(minWidth: 0, maxWidth: .infinity)
-          footer(group.answer(.gemini)).frame(minWidth: 0, maxWidth: .infinity)
-        }
-      }.overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).allowsHitTesting(false) }
-    } else if let second = group.second {
-      VStack(alignment: .leading, spacing: 20) {
-        row(group.first)
-        Divider()
-        row(second).id(second.id)
-      }
-    } else {
-      row(group.first)
-    }
-  }
-  private var transcript: some View {
-    let groups = ResponseGroup.make(room.discussion.lines)
-    return ScrollView {
-      LazyVStack(spacing: 34) {
-        ForEach(groups) { group in
-          replies(group)
-            .frame(maxWidth: sideBySide ? 1740 : 892)
-            .id(group.id)
-        }
-        Color.clear.frame(height: 1)
-      }.scrollTargetLayout().font(.system(size: 16)).padding(.horizontal, 36).padding(.top, 24)
-        .frame(maxWidth: .infinity)
-    }.defaultScrollAnchor(.bottom, for: .initialOffset)
-      .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
-      .scrollPosition($position)
-      .onScrollPhaseChange { _, phase, context in
-        scrolling = phase == .interacting || phase == .decelerating
-        if scrolling || phase == .idle && context.geometry.contentSize.height - context.geometry.visibleRect.maxY <= 4 {
-          following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY <= 4
-        }
-      }
-      .onScrollGeometryChange(for: Bool.self) { geo in
-        geo.contentSize.height - geo.visibleRect.maxY <= 4
-      } action: { _, atEnd in
-        if scrolling || atEnd { following = atEnd }
-      }
-      .overlay(alignment: .bottom) {
-        if !following {
-          Button {
-            following = true
-            position.scrollTo(edge: .bottom)
-          } label: {
-            Image(systemName: "arrow.down").frame(width: 30, height: 30)
-              .background(.regularMaterial, in: Circle()).shadow(
-                color: .black.opacity(0.12), radius: 4, y: 1)
-          }.buttonStyle(.plain).padding(.bottom, 8).help("回到最新消息")
-        }
-      }
-      .onChange(of: room.discussion.lines.last?.id) { _, new in
-        guard new != nil, let line = room.discussion.lines.last else { return }
-        if line.speaker == "我" && line.regarding == nil { following = true }
-        if following { position.scrollTo(edge: .bottom) }
-      }
-  }
-  private func running(_ busy: [Participant]) -> some View {
-    ForEach(busy, id: \.self) { model in
-      if let slot = room.pending[model] { LiveActivity(model: model, slot: slot) }
-    }
-  }
-  @ViewBuilder private var waiting: some View {
-    let busy = Participant.allCases.filter {
-      room.pending[$0] != nil && room.pending[$0]?.paused == nil && room.pending[$0]?.choice == nil
-    }
-    if !busy.isEmpty {
-      HStack(spacing: 9) {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 20) { running(busy) }
-          VStack(alignment: .leading, spacing: 8) { running(busy) }
-        }
-        Spacer()
-        if room.independent != nil {
-          if busy.count == 1, let model = busy.first {
-            Button("停止") { room.stopJob(model) }.buttonStyle(.link).foregroundStyle(.secondary)
-          } else {
-            Menu("停止") { ForEach(busy, id: \.self) { m in Button(m.rawValue) { room.stopJob(m) } } }
-              .menuStyle(.borderlessButton).fixedSize()
-          }
-        } else if !room.sending {
-          if busy.count == 1, let model = busy.first {
-            Button("暂停接收") { room.pauseReading(model) }.buttonStyle(.link)
-          } else {
-            Menu("暂停接收") {
-              ForEach(busy, id: \.self) { m in Button(m.rawValue) { room.pauseReading(m) } }
-            }.menuStyle(.borderlessButton).fixedSize()
-          }
-        }
-      }.font(.callout).help(room.independent == nil ? "暂停接收后，原客户端的任务会继续运行。" : "停止指定模型的本轮任务。")
-    }
-  }
   @ViewBuilder private var statusBar: some View {
-    waiting
-    ForEach(Participant.allCases, id: \.self) { target in
-      if let message = room.pending[target]?.paused {
-        HStack(spacing: 10) {
-          Face(model: target, size: 16)
-          Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 0)
-          if room.independent != nil {
-            Button("关闭提示") { room.skip(target) }.fixedSize()
-          } else {
-            Button("跳过") { room.skip(target) }.fixedSize()
-            Button("重新读取") { room.listen(target) }.fixedSize().help("仅读取原回复，不重复发送")
-          }
-        }.font(.callout).buttonStyle(.link).disabled(room.sending)
-      }
-    }
     if room.incompleteAddress && room.suggestion == nil {
       Text("请补全 @GPT 或 @Gemini，删除 @ 可问两位。").font(.callout).foregroundStyle(.secondary)
     } else if room.suggestion == nil && !room.input.isEmpty
@@ -446,7 +646,7 @@ struct RoomView: View {
     } label: {
       Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
         .foregroundStyle(paper).frame(width: 38, height: 38)
-        .background(Color.primary.opacity(enabled ? 1 : 0.31), in: Circle())
+        .background((enabled ? Color.accentColor : Color.primary.opacity(0.3)), in: Circle())
         .contentShape(Circle())
     }.buttonStyle(.plain).disabled(!enabled).accessibilityLabel(title).help(title)
   }
@@ -483,7 +683,7 @@ struct RoomView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.1)))
         .shadow(color: .black.opacity(0.14), radius: 12, y: 3)
-        .fixedSize().offset(x: 92, y: -CGFloat(19 + 41 * q.options.count))
+        .fixedSize().offset(x: 13, y: -CGFloat(19 + 41 * q.options.count))
     }
   }
   private var sharingButton: some View {
@@ -495,14 +695,9 @@ struct RoomView: View {
       room.toggleSharing()
       editing = true
     } label: {
-      Group {
-        if on {
-          Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 17))
-        } else {
-          SeparateGlyph()
-        }
-      }.foregroundStyle(.secondary).frame(width: 40, height: 38).contentShape(Rectangle())
-    }.buttonStyle(.plain).help(hint).accessibilityLabel("共享对话")
+      SharingGlyph(progress: on ? 1 : 0)
+        .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
+    }.buttonStyle(ComposerButtonStyle()).help(hint).accessibilityLabel("共享对话")
       .accessibilityValue(on ? "已开启" : "已关闭").accessibilityHint(hint)
   }
   private var attachButton: some View {
@@ -518,8 +713,8 @@ struct RoomView: View {
       }
     } label: {
       Image(systemName: "paperclip").font(.system(size: 18))
-        .foregroundStyle(.secondary).frame(width: 30, height: 38).contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityLabel("添加附件").help("添加图片或文件，也可以粘贴或拖入")
+        .foregroundStyle(.secondary)
+    }.buttonStyle(ComposerButtonStyle()).accessibilityLabel("添加附件").help("添加图片或文件，也可以粘贴或拖入")
   }
   private var composer: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -544,26 +739,28 @@ struct RoomView: View {
             .font(.caption).foregroundStyle(.secondary)
         }
       }
-      HStack(alignment: .bottom, spacing: 8) {
-        attachButton
-        sharingButton
-        TextField(
-          room.pending.count == 2
-            ? "可以先写下一句，不会自动发送"
-            : (room.discussion.sharing ? "一起问，或用 @ 点名" : "分别问，或用 @ 点名"),
-          text: $room.input, axis: .vertical
-        )
-        .font(.system(size: 16)).lineLimit(1...7).textFieldStyle(.plain).focused($editing)
-        .padding(.vertical, 9)
-        .onSubmit { if !room.mentionKey(36) { room.send() } }
-        sendKey
-      }.padding(12)
-        .background(paper, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(Color.primary.opacity(0.12))
-        )
-        .shadow(color: .black.opacity(0.075), radius: 10, y: 3)
-        .overlay(alignment: .topLeading) { candidates }
+      HStack(alignment: .bottom, spacing: 10) {
+        attachButton.padding(.bottom, 8)
+        sharingButton.padding(.bottom, 8)
+        HStack(alignment: .bottom, spacing: 8) {
+          TextField(
+            room.pending.count == 2
+              ? "可以先写下一句，不会自动发送"
+              : (room.discussion.sharing ? "一起问，或用 @ 点名" : "分别问，或用 @ 点名"),
+            text: $room.input, axis: .vertical
+          )
+          .font(.system(size: 15)).lineLimit(1...7).textFieldStyle(.plain).focused($editing)
+          .padding(.vertical, 9)
+          .onSubmit { if !room.mentionKey(36) { room.send() } }
+          sendKey
+        }.padding(12).padding(.leading, 6)
+          .background(paper, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(Color.primary.opacity(0.085))
+          )
+          .shadow(color: .black.opacity(0.055), radius: 12, y: 2)
+          .overlay(alignment: .topLeading) { candidates }
+      }
     }
     .contentShape(Rectangle())
     .onDrop(of: [UTType.fileURL, .image], isTargeted: $dropping) { providers in
@@ -576,11 +773,19 @@ struct RoomView: View {
           .allowsHitTesting(false)
       }
     }
-    .padding(.horizontal, 24).padding(.bottom, 22).padding(.top, 6).frame(maxWidth: 940)
+    .conversationWidth(sideBySide: sideBySide)
+    // A persistent scroll bar takes space inside the transcript, outside the composer.
+    .padding(.trailing, scrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0)
+    .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+      scrollerStyle = NSScroller.preferredScrollerStyle
+    }
+    .padding(.bottom, 22).padding(.top, 6)
   }
   var body: some View {
     VStack(spacing: 0) {
-      if room.discussion.lines.isEmpty { empty } else { transcript }
+      if room.discussion.lines.isEmpty { empty } else {
+        TranscriptViewport(resizing: resizing, content: RoomTranscript(room: room, sideBySide: sideBySide))
+      }
       composer
     }.frame(minWidth: 490, minHeight: 450).background(paper)
       .onAppear { editing = true }

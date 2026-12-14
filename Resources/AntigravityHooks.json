@@ -1,0 +1,23 @@
+{
+  "relay": {
+    "Stop": [
+      {
+        "type": "command",
+        "timeout": 2,
+        "command": "/usr/bin/jq -e '(.transcriptPath // \"\" | contains(\"/.gemini/antigravity/brain/\")) and (.lastUserInput // \"\" | test(\"^【讨论 [A-Fa-f0-9]{8}】\")) and ((.rootConversationId // .conversationId) == .conversationId)' >/dev/null 2>&1 && /usr/bin/notifyutil -q -z 0 -p local.relay.antigravity.updated; printf '%s\\n' '{\"decision\":\"stop\"}'"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 2,
+            "command": "/usr/bin/jq -e '(.transcriptPath // \"\" | contains(\"/.gemini/antigravity/brain/\")) and (.lastUserInput // \"\" | test(\"^【讨论 [A-Fa-f0-9]{8}】\")) and ((.rootConversationId // .conversationId) == .conversationId)' >/dev/null 2>&1 && /usr/bin/notifyutil -q -z 0 -p local.relay.antigravity.updated; printf '%s\\n' '{\"decision\":\"allow\"}'"
+          }
+        ]
+      }
+    ]
+  }
+}

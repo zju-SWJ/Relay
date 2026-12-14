@@ -26,14 +26,32 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     isReleasedWhenClosed = false
     delegate = self
   }
+  // On a laptop the first window can already fill the screen. AppKit has no
+  // previous frame to restore until the user has zoomed from a smaller window.
+  private var hasRestoreFrame = false
+  override func zoom(_ sender: Any?) {
+    if styleMask.contains(.fullSizeContentView), isZoomed, !hasRestoreFrame, let area = screen?.visibleFrame {
+      let dx = max(0, min(area.width * 0.09, (area.width - minSize.width) / 2))
+      let dy = max(0, min(area.height * 0.07, (area.height - minSize.height) / 2))
+      setFrame(area.insetBy(dx: dx, dy: dy).integral, display: true)
+      return
+    }
+    if !isZoomed { hasRestoreFrame = true }
+    super.zoom(sender)
+  }
   var commandHandler: ((String) -> Bool)?
-  var mentionHandler: ((UInt16) -> Bool)?
+  var composingRoom: (() -> Room?)?
   override func sendEvent(_ event: NSEvent) {
     if event.type == .keyDown, let editor = firstResponder as? NSTextView, !editor.hasMarkedText(),
-      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-      mentionHandler?(event.keyCode) == true
+      let room = composingRoom?(), room.composing
     {
-      return
+      let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+      // A vertical SwiftUI TextField otherwise submits on Shift-Return too.
+      if modifiers == .shift, event.keyCode == 36 || event.keyCode == 76 {
+        editor.insertText("\n", replacementRange: editor.selectedRange())
+        return
+      }
+      if modifiers.isEmpty, room.mentionKey(event.keyCode) { return }
     }
     super.sendEvent(event)
   }

@@ -12,6 +12,7 @@ enum ActivityPhase: String {
   case searching = "正在搜索"
   case tools = "正在使用工具"
   case compacting = "正在整理上下文"
+  case asking = "等你选择"
 
   static func codex(_ item: JSON) -> Self? {
     switch item["type"] as? String {
@@ -119,6 +120,17 @@ struct ActivityFeed {
 
 struct ReplyTime: View {
   let report: RunReport
+  let room: Room
+  let line: DiscussionLine
+  let supplement: Bool
+  @State private var minutes = "60"
+  private var scheduled: FollowUp? { room.followUps.first { $0.answer == line.id } }
+  private var canSchedule: Bool {
+    guard room.independent != nil, let model = Participant(rawValue: line.speaker),
+      room.sessions[model] != nil, let id = line.questionID,
+      room.pending[model]?.question.followUpTo != line.id else { return false }
+    return room.discussion.lines.contains { $0.id == id && $0.turnNumber != nil }
+  }
   @State private var visible = false
   private func value(_ label: String, _ amount: Int?) -> some View {
     Group {
@@ -139,13 +151,17 @@ struct ReplyTime: View {
       HStack(spacing: 4) {
         Image(systemName: "clock").font(.system(size: 11))
         Text(time).monospacedDigit()
+        if let scheduled {
+          Image(systemName: "alarm").padding(.leading, 6)
+          Text(scheduled.due, style: .time)
+        }
       }.font(.system(size: 12)).foregroundStyle(.secondary)
         .frame(minHeight: 24).contentShape(Rectangle())
-    }.buttonStyle(.plain).fixedSize().help("回答耗时 " + time + "，点击查看详情").accessibilityLabel("耗时 " + time + "，查看详情")
+    }.buttonStyle(.plain).fixedSize().help("查看耗时详情")
       .popover(isPresented: $visible) {
         VStack(alignment: .leading, spacing: 9) {
           HStack {
-            Text("总耗时")
+            Text(supplement ? "最近一次跟进耗时" : "总耗时")
             Spacer()
             Text(time)
           }.fontWeight(.medium)
@@ -164,22 +180,124 @@ struct ReplyTime: View {
               value("其中推理", c.reasoning)
             }
           }
+          if canSchedule {
+            Divider()
+            if let scheduled {
+              Text("将在 " + scheduled.due.formatted(date: .abbreviated, time: .shortened) + " 跟进")
+              Button("取消跟进") {
+                room.cancelFollowUp(line.id)
+                visible = false
+              }
+            } else {
+              Text("定时跟进").fontWeight(.medium)
+              Text("让 " + line.speaker + " 回原会话检查一次，结果补在这里。会使用模型额度。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+              HStack {
+                TextField("分钟", text: $minutes).frame(width: 62)
+                Text("分钟后")
+                Spacer()
+                Button("安排跟进") {
+                  guard let n = Int(minutes), (1...10080).contains(n) else { return }
+                  room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
+                  visible = false
+                }.disabled(!(1...10080).contains(Int(minutes) ?? 0))
+              }
+            }
+          }
         }.monospacedDigit().padding(16).frame(width: 273)
       }
   }
 }
 
+private extension ActivityPhase {
+  var icon: String {
+    switch self {
+    case .sending: return "arrow.up"
+    case .waiting, .thinking: return "ellipsis"
+    case .writing: return "text.alignleft"
+    case .running: return "terminal"
+    case .editing: return "pencil"
+    case .reading: return "doc.text"
+    case .searching: return "magnifyingglass"
+    case .tools: return "wrench.and.screwdriver"
+    case .compacting: return "text.justify"
+    case .asking: return "questionmark.bubble"
+    }
+  }
+}
+
 struct LiveActivity: View {
+  let room: Room
   let model: Participant
   let slot: Pending
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var active: Bool { room.pending[model]?.token == slot.token }
+  private var canStop: Bool { room.independent != nil || !room.sending }
+
+  @ViewBuilder private var openGemini: some View {
+    if let pair = room.pair, model == .gemini {
+      Button {
+        guard active else { return }
+        controls.performAction(native: true) { try pair.openTargetAG(rootForAG()) }
+      } label: {
+        Image(systemName: "arrow.up.forward.app").frame(width: 24, height: 24)
+      }.buttonStyle(.plain).disabled(room.sending)
+        .help("打开配对的 Antigravity 对话，处理提问或审批")
+        .accessibilityLabel("打开配对的 Antigravity 对话")
+    }
+  }
+
   var body: some View {
-    HStack(spacing: 7) {
-      Face(model: model, size: 16)
-      Text(model.rawValue).fontWeight(.medium)
-      Text(slot.phase.rawValue).foregroundStyle(.secondary)
-      TimelineView(.periodic(from: .now, by: 1)) { _ in
-        Text(RunReport.time(slot.elapsed, live: true)).monospacedDigit().foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 10) {
+      if slot.question.followUpTo == nil {
+        ReplyHeader(model: model, setting: slot.setting)
+      } else {
+        Label("定时跟进", systemImage: "alarm").font(.callout).foregroundStyle(.secondary)
       }
-    }.font(.system(size: 13)).fixedSize()
+      if let message = slot.paused {
+        Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 16) {
+          if let failure = slot.resumeFailure {
+            Button("重试 " + model.rawValue) { if active { room.retry(model) } }
+              .help("仅向原会话重新发送这条问题")
+            if failure.canFork {
+              Button("从这里分支") { if active { room.retry(model, fork: true) } }
+                .help("带上已有记录，在新分支发送原问题。后续消息留在分支中，工作文件夹不变。")
+            }
+          }
+          Button(room.independent == nil ? "跳过" : "关闭提示") { if active { room.skip(model) } }
+          openGemini
+          if room.independent == nil {
+            Button("重新读取") { if active { room.listen(model) } }.help("仅读取原回复，不重复发送")
+          }
+        }.buttonStyle(.link).disabled(room.sending)
+      } else if let choice = slot.choice {
+        Label(choice.prompt.permission == nil ? "等你选择" : "等你授权", systemImage: "hand.raised")
+          .foregroundStyle(.secondary)
+      } else {
+        HStack(spacing: 8) {
+          Image(systemName: slot.phase.icon)
+            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            .frame(width: 18).accessibilityHidden(true)
+          Text(slot.phase.rawValue)
+          TimelineView(.periodic(from: .now, by: 1)) { _ in
+            Text(RunReport.time(slot.elapsed, live: true)).monospacedDigit()
+          }
+          openGemini
+          if canStop {
+            Button {
+              guard active, room.pending[model]?.choice == nil else { return }
+              if room.independent == nil { room.pauseReading(model) } else { room.stopJob(model) }
+            } label: {
+              Image(systemName: room.independent == nil ? "pause.circle" : "stop.circle")
+                .font(.system(size: 16)).frame(width: 26, height: 26).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+              .accessibilityLabel((room.independent == nil ? "暂停接收 " : "停止 ") + model.rawValue)
+              .help(room.independent == nil ? "暂停接收，原客户端继续运行" : "停止 " + model.rawValue + " 本轮回复")
+          }
+        }.foregroundStyle(.secondary)
+      }
+    }.font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading)
   }
 }

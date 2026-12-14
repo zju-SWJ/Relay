@@ -14,11 +14,91 @@ func waitUntil(_ condition: () -> Bool) -> Bool {
   }
   return condition()
 }
+do {
+  let r = Room(independent: mockConfig)
+  let panel = RelayWindow(title: "Composer")
+  let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+  panel.contentView = editor
+  panel.composingRoom = { r }
+  r.composing = true
+  check(panel.makeFirstResponder(editor), "输入框获得焦点")
+  for code: UInt16 in [36, 76] {
+    editor.string = "问题：替换正文"
+    editor.setSelectedRange(NSRange(location: 3, length: 2))
+    panel.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero,
+      modifierFlags: code == 36 ? [.shift] : [.shift, .numericPad], timestamp: 0,
+      windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+      isARepeat: false, keyCode: code)!)
+    check(editor.string == "问题：\n正文" && editor.selectedRange().location == 4, "Shift + Enter 在选区换行")
+  }
+}
 let releaseFile = mockPath.appendingPathComponent("release")
 let localReader = CodexReader()
 let firstSession = try localReader.info(testID, turns: false)["test"] as? String
 let secondSession = try localReader.info(testID, turns: true)["test"] as? String
 check(firstSession != nil && firstSession == secondSession, "同一读取器复用进程")
+
+do {
+  let r = Room(Pair(thread: testID, conversation: "local", codexName: "A", agName: "B"), [])
+  groups.select(r)
+  let question = r.discussion.begin([.gpt], "paired")[0]
+  r.pending[.gpt] = Pending(question: question)
+  r.received(question)
+  let questionFile = base.appendingPathComponent("paired-question")
+  let readsFile = base.appendingPathComponent("paired-reads")
+  try question.prompt.write(to: questionFile, atomically: true, encoding: .utf8)
+  let name = "local.relay.test." + UUID().uuidString
+  observeCodexUpdates(name)
+  let hooks = try JSONSerialization.jsonObject(with: Data(contentsOf: testRoot.appendingPathComponent("CodexHooks.json"))) as! JSON
+  let stop = (hooks["hooks"] as! [String: [JSON]])["Stop"]![0]
+  let command = ((stop["hooks"] as! [JSON])[0]["command"] as! String)
+    .replacingOccurrences(of: "local.relay.codex.updated", with: name)
+  let home = testRoot.appendingPathComponent("test home")
+  let pairs = home.appendingPathComponent("Library/Application Support/Relay/pairs.json")
+  try FileManager.default.createDirectory(at: pairs.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try JSONEncoder().encode([r.pair!]).write(to: pairs)
+  func stopHook(_ session: String) throws {
+    let process = Process(), input = Pipe(), output = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = ["-c", command]
+    process.environment = ["HOME": home.path]
+    process.standardInput = input
+    process.standardOutput = output
+    try process.run()
+    try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject:
+      ["hook_event_name": "Stop", "session_id": session, "last_assistant_message": "UNVERIFIED"]))
+    try input.fileHandleForWriting.close()
+    process.waitUntilExit()
+    check(process.terminationStatus == 0 && output.fileHandleForReading.readDataToEndOfFile() == Data("{}\n".utf8),
+      "通知不影响 Codex 的结束决定")
+  }
+  r.listen(.gpt)
+  check(waitUntil { r.pending[.gpt]?.phase == .writing }, "配对首查进行中")
+  try Data().write(to: releaseFile)
+  try stopHook(UUID().uuidString)
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+  check(r.discussion.lines.count == 1, "非配对通知不提前读取")
+  let before = Date()
+  try stopHook(testID)
+  try stopHook(testID)
+  check(waitUntil { r.pending.isEmpty } && Date().timeIntervalSince(before) < 1.2, "配对通知提前接收")
+  check(r.discussion.lines.count == 2 && r.discussion.lines.last?.text == "PAIRED_REPLY", "只接收核对后的最终回复一次")
+  let reads = try String(contentsOf: readsFile, encoding: .utf8).split(separator: "\n")
+  check(reads.count == 2 && Set(reads).count == 1, "重复通知复用同一读取连接")
+  let fallback = r.discussion.begin([.gpt], "fallback")[0]
+  try fallback.prompt.write(to: questionFile, atomically: true, encoding: .utf8)
+  r.pending[.gpt] = Pending(question: fallback)
+  r.received(fallback)
+  r.listen(.gpt, manual: false)
+  r.pauseReading(.gpt)
+  try stopHook(testID)
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.85))
+  check(r.pending[.gpt]?.paused != nil && r.discussion.lines.count == 3, "通知不会恢复暂停接收的对话")
+  r.listen(.gpt, manual: false)
+  check(waitUntil { r.pending.isEmpty } && r.discussion.lines.count == 4, "无通知也能按原定时检查接收")
+  groups.clear(r)
+  for file in [questionFile, readsFile, releaseFile] { try FileManager.default.removeItem(at: file) }
+}
 
 for initial in Participant.allCases {
   let follow: Participant = initial == .gpt ? .gemini : .gpt
@@ -164,7 +244,7 @@ for participant in Participant.allCases {
   check(waitUntil { r.pending.isEmpty && r.sessions[participant] != nil }, "首次接收")
   let targetFile = base.appendingPathComponent(participant.rawValue)
   let initial = try String(contentsOf: targetFile, encoding: .utf8)
-  check(initial.contains("群聊") && !initial.contains("【讨论 "), "CLI 首问带背景，不带定位码")
+  check(initial.contains("群聊") && initial.hasSuffix("【第 1 轮 · 我】\n第一问") && !initial.contains("【讨论 "), "CLI 首问带背景，不带定位码")
   groups.select(rightRoom)
   check(waitUntil { groups.rooms[r.id] == nil }, "切走释放已完成对话")
   groups.open(r.id)
@@ -173,7 +253,42 @@ for participant in Participant.allCases {
   resumed.input = "@" + participant.rawValue + " 继续"
   resumed.send()
   check(waitUntil { resumed.pending.isEmpty && resumed.discussion.lines.count == 4 }, "恢复原会话继续提问")
-  check(try String(contentsOf: targetFile, encoding: .utf8) == "继续", "CLI 后续没有增量仅带原文")
+  check(try String(contentsOf: targetFile, encoding: .utf8) == "【第 2 轮 · 我】\n继续", "CLI 恢复后轮次连续，无历史就只加编号")
+}
+for model in Participant.allCases {
+  for fork in [false, true] {
+    let r = Room(independent: mockConfig)
+    groups.select(r)
+    let original = UUID().uuidString
+    r.sessions[model] = original
+    let lock = base.appendingPathComponent("writer-busy")
+    let targetFile = base.appendingPathComponent(model.rawValue)
+    let peerFile = base.appendingPathComponent(model.peer.rawValue)
+    try Data().write(to: lock)
+    try Data().write(to: targetFile)
+    r.input = "问题：\n第二行"
+    r.send()
+    check(waitUntil { r.pending[model]?.resumeFailure?.canFork == true && r.pending[model.peer] == nil }, "恢复被拒绝，另一方独立完成")
+    check(try Data(contentsOf: targetFile).isEmpty, "无法恢复时不发送消息")
+    let q = r.pending[model]!.question
+    let peer = r.sessions[model.peer]
+    try Data().write(to: peerFile)
+    if !fork { try FileManager.default.removeItem(at: lock) }
+    r.input = "保留输入"
+    r.toggleSharing()
+    r.retry(model, fork: fork)
+    r.retry(model, fork: !fork)
+    check(waitUntil { r.pending.isEmpty }, "仅恢复失败的一方")
+    check(r.sessions[model] != nil && (r.sessions[model] != original) == fork, "仅分支切换会话")
+    check(try String(contentsOf: targetFile, encoding: .utf8) == q.body, "保留原轮次与发送时的共享设置")
+    check(try Data(contentsOf: peerFile).isEmpty && r.sessions[model.peer] == peer, "不重发给另一方")
+    check(r.discussion.lines.count == 3 && r.input == "保留输入", "不重复追加问题或清空新输入")
+    if fork {
+      check(try String(contentsOf: base.appendingPathComponent("fork-parent"), encoding: .utf8) == original, "使用原会话创建分支")
+      try FileManager.default.removeItem(at: lock)
+      check(GroupRecord(r)?.restored().sessions[model] == r.sessions[model], "后续使用新分支")
+    }
+  }
 }
 do {
   rightRoom.toggleSharing()
@@ -194,7 +309,7 @@ do {
   r.send()
   check(waitUntil { r.sessions[.gemini] != nil }, "关闭时可单独问对方")
   let endpoint = base.appendingPathComponent("Gemini")
-  check(try String(contentsOf: endpoint, encoding: .utf8) == "SEPARATE", "模拟 Gemini 未收到 GPT 在途问题")
+  check(try String(contentsOf: endpoint, encoding: .utf8) == "【第 2 轮 · 我】\nSEPARATE", "模拟 Gemini 未收到 GPT 在途问题")
   r.toggleSharing()
   try Data().write(to: releaseFile)
   check(waitUntil { r.pending.isEmpty } && !r.discussion.didReceive(source.id, .gemini), "途中开启不改请求")
@@ -208,7 +323,7 @@ do {
   check(waitUntil { recovered.pending.isEmpty }, "多轮各自回答")
   for model in Participant.allCases {
     let text = try String(contentsOf: base.appendingPathComponent(model.rawValue), encoding: .utf8)
-    check(text == "BOTH_SEPARATE", "两端连续多轮只读到同一问题")
+    check(text == "【第 3 轮 · 我】\nBOTH_SEPARATE", "两端连续多轮只读到同一问题")
   }
   check(recovered.receipt(for: prior)?.confirmed == false, "未传递的回复不亮")
   recovered.toggleSharing()
@@ -216,8 +331,19 @@ do {
   recovered.send()
   check(waitUntil { recovered.pending.isEmpty }, "重新开启后完成追问")
   let carried = try String(contentsOf: endpoint, encoding: .utf8)
-  check(carried.contains("PRIVATE_GPT") && carried.contains("REPLY") && !carried.contains("BOTH_SEPARATE"),
-        "恢复后收到另一端此前问答，不重发已知问题")
+  check(carried.contains("【第 1 轮 · 我的原问题】\n> @GPT PRIVATE_GPT\n【第 1 轮 · GPT】\n> REPLY")
+    && carried.contains("【第 3 轮 · GPT】\n> REPLY")
+    && !carried.contains("BOTH_SEPARATE") && !carried.contains("轮 · Gemini】") && !carried.contains("第 2 轮") && carried.hasSuffix("【第 4 轮 · 我】\nCATCH_UP"),
+    "Gemini 实际输入包含原题和对应答案，不带自己的旧回答")
+  recovered.input = "@GPT REVIEW"
+  recovered.send()
+  check(waitUntil { recovered.pending.isEmpty }, "另一端接回讨论")
+  let reverse = try String(contentsOf: base.appendingPathComponent("GPT"), encoding: .utf8)
+  check(reverse.contains("【第 2 轮 · 我的原问题】\n> @Gemini SEPARATE\n【第 2 轮 · Gemini】\n> REPLY")
+    && reverse.contains("【第 3 轮 · Gemini】\n> REPLY")
+    && reverse.contains("【第 4 轮 · 我的原问题】\n> @Gemini CATCH_UP\n【第 4 轮 · Gemini】\n> REPLY")
+    && !reverse.contains("PRIVATE_GPT") && !reverse.contains("BOTH_SEPARATE") && reverse.hasSuffix("【第 5 轮 · 我】\nREVIEW"),
+    "GPT 实际输入按提问顺序补齐，追问不嵌套旧记录")
   check(recovered.receipt(for: prior)?.confirmed == true, "补齐后点亮")
   try FileManager.default.removeItem(at: releaseFile)
 }
@@ -274,7 +400,7 @@ do {
   paired.accept(question,reply:"回复")
   paired.sharing = false
   let isolated = paired.begin([.gemini],"第二问")[0]
-  check(isolated.body == "第二问" && isolated.images.isEmpty, "关闭共享隔离旧附件")
+  check(isolated.body == "【第 2 轮 · 我】\n第二问" && isolated.images.isEmpty, "关闭共享隔离旧附件")
   paired.accept(isolated, reply:"回答")
   paired.sharing = true
   check(paired.begin([.gemini],"继续")[0].body.contains(doc.path),"重新开启补充文件引用")
@@ -413,6 +539,109 @@ do {
     "GPT 内嵌图、文件 URL 和本机路径")
   groups.forget(r.id)
   check(!readableFile(local[0]) && readableFile(file) && readableFile(pdf), "清理生成副本保留原件")
+  try FileManager.default.removeItem(at: releaseFile)
+}
+
+// The CLI fixture returns a delta for GPT and a repeated prefix for Gemini.
+do {
+  let r = Room(independent: mockConfig)
+  groups.select(r)
+  try Data().write(to: releaseFile)
+  r.input = "TASK"
+  r.send()
+  check(waitUntil { r.pending.isEmpty }, "定时任务原回答")
+  let question = r.discussion.lines[0]
+  let g = r.discussion.lines.first { $0.speaker == "GPT" }!
+  let m = r.discussion.lines.first { $0.speaker == "Gemini" }!
+  let sessions = r.sessions
+  r.input = "LATER"
+  r.send()
+  check(waitUntil { r.pending.isEmpty } && r.discussion.didReceive(g.id, .gemini), "中途继续聊天和送达")
+  r.input = "尚未发出"
+  r.scheduleFollowUp(g, at: Date().addingTimeInterval(300))
+  r.scheduleFollowUp(g, at: Date().addingTimeInterval(600))
+  r.scheduleFollowUp(m, at: Date().addingTimeInterval(300))
+  check(r.followUps.count == 2, "同一个回答只保留一个闹钟")
+  r.cancelFollowUp(m.id)
+  groups.io.sync {}
+  let record = try groups.storage.read(r.id)
+  check(record.followUps?.count == 1 && record.followUps?.first?.answer == g.id, "取消跟进后存盘")
+  let other = Room(independent: mockConfig)
+  groups.select(other)
+  other.input = "保留焦点"
+  groups.io.sync {}
+  check(groups.rooms[r.id] === r, "等待期间保留非前台对话")
+  // Simulate a fresh launch with a missed deadline, using the real loader.
+  r.followUpTimer?.invalidate()
+  let resumed = Room(independent: mockConfig)
+  resumed.discussion = record.discussion
+  resumed.sessions = record.sessions
+  resumed.input = record.draft
+  resumed.followUps = [FollowUp(answer: g.id, model: .gpt, session: sessions[.gpt]!, due: .distantPast)]
+  try groups.storage.save(GroupRecord(resumed)!)
+  groups.forget(r.id)
+  try FileManager.default.removeItem(at: releaseFile)
+  groups.load()
+  check(waitUntil { groups.rooms[resumed.id]?.pending[.gpt]?.phase == .running }, "重启后恢复过期的一次跟进")
+  let live = groups.rooms[resumed.id]!
+  let inFlight = try groups.storage.read(live.id)
+  check(inFlight.followUps == nil && inFlight.interrupted == [.gpt], "发送前移除闹钟，异常中断不重试")
+  let inflightRows = ResponseGroup.make(live.discussion.lines, pending: live.pending)
+  check(inflightRows[1].waiting[.gpt] != nil && inflightRows[1].answer(.gpt)?.id == g.id, "保留原回答并显示进度")
+  live.scheduleFollowUp(m, at: Date().addingTimeInterval(0.05))
+  check(waitUntil { live.pending[.gemini]?.phase == .writing }, "两边定时跟进互不阻塞")
+  for model in Participant.allCases {
+    let body = try String(contentsOf: base.appendingPathComponent(model.rawValue), encoding: .utf8)
+    check(body.hasPrefix("【第 1 轮 · 定时跟进】") && !body.contains("LATER") && !body.contains("REPLY"),
+      "跟进只回原会话，不拼接后续的聊天记录")
+  }
+  try Data().write(to: releaseFile)
+  check(waitUntil { live.pending.isEmpty && groups.rooms[live.id] == nil }, "后台跟进完成后释放房间")
+  check(groups.active === other && other.input == "保留焦点", "不抢焦点")
+  groups.open(live.id)
+  check(waitUntil { groups.active?.id == live.id }, "能打开后台跟进的会话")
+  let current = groups.active!
+  check(current.input == "尚未发出" && current.sessions == sessions && current.followUps.isEmpty, "恢复原会话、保留输入")
+  check(current.discussion.unreadFollowUps == [question.id] && groups.entries[current.id]?.hasUpdate == true,
+    "旧问题收到两条补充，只提示一次并指向原轮")
+  let rows = ResponseGroup.make(current.discussion.lines)
+  check(rows.count == 4 && rows[1].id == .replies(question.id) && rows[1].models.count == 2, "补充不新增问题或覆盖另一列")
+  let plus = rows[1].additions[.gpt]![0]
+  check(plus.text == "NEW_GPT" && rows[1].additions[.gemini]?.first?.text == "NEW_GEMINI", "每侧只追加新内容")
+  check(current.receipt(for: plus)?.confirmed == false, "旧回复已送达不代表补充也送达")
+  var trial = current.discussion
+  trial.sharing = false
+  let privateQ = trial.begin([.gemini], "PRIVATE")[0]
+  check(!privateQ.body.contains("NEW_GPT"), "关闭共享时不发送补充")
+  trial.accept(privateQ, reply: "ok")
+  trial.sharing = true
+  let shared = trial.begin([.gemini], "REVIEW")[0]
+  check(shared.body.contains("【第 1 轮 · GPT 补充】\n> NEW_GPT") && !shared.body.contains("NEW_GEMINI")
+    && !shared.shared.contains(g.id) && shared.body.hasSuffix("【第 4 轮 · 我】\nREVIEW"), "按原轮次只转新增，跟进不消耗轮次")
+  trial.accept(shared, reply: "ok")
+  check(trial.didReceive(plus.id, .gemini) && !trial.begin([.gemini], "OTHER")[0].body.contains("NEW_GPT"), "补充只传一次")
+  let sample = FollowUp(answer: g.id, model: .gpt, session: sessions[.gpt]!, due: Date())
+  let q = sample.request(in: current.discussion)!
+  for reply in [FollowUp.unchanged, "NEW_GPT", "REPLY\n\nNEW_GPT"] {
+    var d = current.discussion
+    d.accept(q, reply: reply)
+    check(d.lines.count == current.discussion.lines.count, "没有新结论不添加重复回答")
+  }
+  current.input = "@GPT BUSY"
+  try FileManager.default.removeItem(at: releaseFile)
+  current.send()
+  let existing = current.pending[.gpt]?.token
+  current.scheduleFollowUp(g, at: Date())
+  check(waitUntil { current.pending[.gpt]?.phase == .running } && current.pending[.gpt]?.token == existing
+    && current.followUps.count == 1, "忙时等待不抢占")
+  try Data().write(to: releaseFile)
+  check(waitUntil { current.followUps.isEmpty && current.pending.isEmpty }, "空闲后执行")
+  current.scheduleFollowUp(g, at: Date())
+  current.sessions[.gpt] = UUID().uuidString
+  check(waitUntil { current.followUps.isEmpty } && current.notice.contains("原会话已变更") && current.pending.isEmpty, "会话变更不误发")
+  current.scheduleFollowUp(m, at: Date())
+  groups.forget(current.id)
+  check(current.followUps.isEmpty && current.followUpTimer?.isValid != true, "删除会话同时取消跟进")
   try FileManager.default.removeItem(at: releaseFile)
 }
 print("Relay passed \(count) checks")

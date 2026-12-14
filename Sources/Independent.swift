@@ -305,7 +305,7 @@ func chooseIndependent() -> IndependentConfig? {
 }
 
 extension Room {
-  func startJob(_ q: Question, _ config: IndependentConfig) {
+  func startJob(_ q: Question, _ config: IndependentConfig, fork: Bool = false) {
     let target = q.target
     guard let slot = pending[target] else { return }
     let job = CLIJob(roomID: id)
@@ -317,7 +317,7 @@ extension Room {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let result = Result {
         try job.run(
-          config, q, previous: previous,
+          config, q, previous: previous, fork: fork,
           choice: { [weak self] request in
             DispatchQueue.main.async { [weak self] in
               guard let self, self.pending[target]?.token == slot.token else {
@@ -334,6 +334,7 @@ extension Room {
           DispatchQueue.main.async { [weak self] in
             guard let self, self.pending[target]?.token == slot.token else { return }
             self.received(q, session: session)
+            if fork { self.notice = "\(target.rawValue) 已转到新分支，后续消息将发到这里。" }
           }
         }
       }
@@ -343,6 +344,9 @@ extension Room {
         switch result {
         case .success(let text):
           self.finish(q, reply: text.trimmingCharacters(in: .newlines), context: job.activity.context, files: job.files)
+        case .failure(let failure as CLIJob.ResumeFailure):
+          self.pending[target]?.resumeFailure = failure
+          self.pause(target, "未发送。" + failure.message)
         case .failure(let stopped as ApprovalStopped):
           self.pending[target] = nil
           self.notice = stopped.message
@@ -353,6 +357,18 @@ extension Room {
       }
     }
   }
+  func retry(_ model: Participant, fork: Bool = false) {
+    guard let config = independent, let slot = pending[model], let failure = slot.resumeFailure,
+      !fork || failure.canFork, jobs[model] == nil else { return }
+    let question = slot.question
+    if question.followUpTo == nil {
+      do { try Draft.validateFiles(question.line.files ?? []) }
+      catch { pause(model, (error as? Fail)?.description ?? "附件不可用。"); return }
+    }
+    pending[model] = Pending(question: question, setting: slot.setting)
+    startJob(question, config, fork: fork)
+  }
+
   var waitingForChoice: Participant? {
     Participant.allCases.filter { pending[$0]?.choice != nil }.min {
       (pending[$0]?.choice?.arrived ?? .max) < (pending[$1]?.choice?.arrived ?? .max)
@@ -370,8 +386,8 @@ extension Room {
     pending[model]?.choice = nil
     pending[model]?.phase = .waiting
     lastActivity = Date()
-    if request.prompt.permission == nil {
-      discussion.recordChoice(model, prompt: request.prompt, answers: answers)
+    if request.prompt.permission == nil, let id = pending[model]?.question.line.id {
+      discussion.recordChoice(model, prompt: request.prompt, answers: answers, for: id)
     }
     request.resolve(answers)
     groups.save(self)

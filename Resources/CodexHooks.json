@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "async": true,
+            "timeout": 2,
+            "command": "/usr/bin/jq -e --slurpfile pairs \"$HOME/Library/Application Support/Relay/pairs.json\" '.session_id as $id | .hook_event_name == \"Stop\" and ($id | type == \"string\" and length > 0) and any($pairs[0][]; .thread == $id)' >/dev/null 2>&1 && /usr/bin/notifyutil -q -z 0 -p local.relay.codex.updated; printf '{}\\n'"
+          }
+        ]
+      }
+    ]
+  }
+}

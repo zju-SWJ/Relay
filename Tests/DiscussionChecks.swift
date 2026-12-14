@@ -1,3 +1,5 @@
+import SQLite3
+
 var count = 0
 func check(_ condition: Bool, _ message: String) {
   precondition(condition, message)
@@ -34,6 +36,70 @@ let progress: JSON = ["type": "agentMessage", "phase": "commentary", "text": "�
 let complete: JSON = ["type": "agentMessage", "phase": "final_answer", "text": "终稿"]
 let done: JSON = ["status": "completed", "items": [me, progress, complete]]
 check(try codexReply([done], question: first[0]) == "终稿", "只返回最终回答")
+do {
+  let root = base.appendingPathComponent("native-test")
+  let id = UUID().uuidString.lowercased()
+  let url = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+  try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let prompt = first[1].prompt
+  let text = String(repeating: "长回复\n", count: 2000) + "完整结尾"
+  let user: JSON = ["type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 2,
+    "status": "DONE", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"]
+  let reply: JSON = ["type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3,
+    "status": "DONE", "content": text, "thinking": "不可转发"]
+  func writeTranscript(_ rows: [JSON], prefix: Data = Data(), partial: Bool = false) throws {
+    var data = prefix
+    for row in rows {
+      data.append(try JSONSerialization.data(withJSONObject: row))
+      data.append(10)
+    }
+    if partial { data.append(123) }
+    try data.write(to: url)
+  }
+  func readNative(_ body: String = prompt) -> NativeGemini? {
+    NativeGemini.read(id, prompt: body, root: root)
+  }
+  let path = root.appendingPathComponent("conversation_summaries.db").path
+  check(readNative() == nil && !FileManager.default.fileExists(atPath: path), "缺少摘要时不创建数据库")
+  var db: OpaquePointer?
+  check(sqlite3_open(path, &db) == SQLITE_OK, "临时客户端记录")
+  defer { sqlite3_close(db) }
+  func execute(_ sql: String) {
+    precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+  }
+  execute("""
+    CREATE TABLE conversation_summaries (conversation_id, status, last_user_input_step_index,
+      step_count, not_fully_idle, killed);
+    INSERT INTO conversation_summaries VALUES ('\(id)', 'CASCADE_RUN_STATUS_IDLE', 2, 4, 0, 0);
+    """)
+  check(readNative() == nil, "没有完整日志时使用客户端")
+  var prefix = Data(repeating: 65, count: 2100000)
+  prefix.append(10)
+  try writeTranscript([user, reply], prefix: prefix)
+  check(readNative() == .answer(text), "长历史只取本轮完整原文，不附带思考内容")
+  check(readNative(prompt + "改动") == .edited, "同标记但原文不同禁止退回窗口误收")
+  check(NativeGemini.read(UUID().uuidString.lowercased(), prompt: prompt, root: root) == nil, "不同会话不混用")
+  try writeTranscript([user, reply], partial: true)
+  check(readNative() == nil, "写到一半不能当作完成")
+  for change: JSON in [["truncated_fields": ["content"]], ["status": "ERROR"], ["type": "GENERIC"],
+    ["source": "SYSTEM"], ["step_index": 4], ["media": ["image"]], ["tool_calls": [["name": "ask_question"]]]] {
+    try writeTranscript([user, reply.merging(change) { _, new in new }])
+    check(readNative() == nil, "仅接受已完成且无工具调用的纯正文")
+  }
+  try writeTranscript([user, user.merging(["content":"新的输入"]) { _, new in new }, reply])
+  check(readNative() == nil, "原窗口追加输入后不能串回群聊")
+  try writeTranscript([user, reply])
+  execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING'")
+  check(readNative() == .working(.writing), "运行中的正文只显示状态")
+  for (tool, phase) in [("ask_question", ActivityPhase.asking), ("run_command", .running), ("read_file", .reading)] {
+    var call = reply
+    call["tool_calls"] = [["name": tool]]
+    try writeTranscript([user, call])
+    check(readNative() == .working(phase), "工具活动限当前问题")
+  }
+  execute("UPDATE conversation_summaries SET killed=1")
+  check(readNative() == nil, "已停止的任务不再跟踪")
+}
 check(try codexReply([done], question: second) == nil, "不接旧回复")
 for status in ["inProgress", "interrupted", "completed"] {
   check(
@@ -99,13 +165,137 @@ let pairGroups = ResponseGroup.make(pairRoom.lines)
 check(pairGroups.count == 2 && pairGroups.last?.second?.text == "C后答", "同题并列")
 let solo = pairRoom.begin([.gpt], "你认可吗？")[0]
 check(
-  solo.prompt.contains("同题分别作答") && solo.prompt.contains("G先答") && !solo.prompt.contains("C后答"),
+  solo.prompt.contains("【第 1 轮 · Gemini】") && !solo.prompt.contains("观点") && solo.prompt.contains("G先答") && !solo.prompt.contains("C后答"),
   "同题后续转述")
 pairRoom.accept(solo, reply: "另一个问题")
 check(ResponseGroup.make(pairRoom.lines).count == 4, "单问单独排列")
 
+do {
+  var thread = Discussion([])
+  thread.sharing = false
+  let q = thread.begin(Participant.allCases, "分别判断")
+  var live = [Participant: Pending]()
+  for item in q { live[item.target] = Pending(question: item, phase: .searching) }
+  let start = ResponseGroup.make(thread.lines, pending: live).last!
+  check(start.separate && start.models == [.gpt, .gemini] && start.first == nil, "发送即展示两边进度和隔墙")
+  thread.sharing = true
+  thread.accept(q[1], reply: "先到")
+  live[.gemini] = nil
+  let partial = ResponseGroup.make(thread.lines, pending: live).last!
+  check(partial.id == start.id && partial.separate && partial.waiting[.gpt]?.phase == .searching
+    && partial.answer(.gemini)?.text == "先到", "状态原位变成正文，切换不修改旧墙")
+  let next = thread.begin([.gemini], "继续")[0]
+  live[.gemini] = Pending(question: next, phase: .reading)
+  let rows = ResponseGroup.make(thread.lines, pending: live)
+  check(rows.count == 4 && rows[1].waiting.count == 1 && rows[3].models == [.gemini]
+    && !rows[3].separate, "并发追问对应各自的问题")
+  thread.accept(q[0], reply: "后到")
+  live[.gpt] = nil
+  let arrived = ResponseGroup.make(thread.lines, pending: live)
+  check(arrived[1].answer(.gpt)?.text == "后到" && arrived.last?.id == rows.last?.id, "迟到回复不会挤走下一轮进度")
+  let saved = try JSONEncoder().encode(thread)
+  let loaded = try JSONDecoder().decode(Discussion.self, from: saved)
+  let history = ResponseGroup.make(loaded.lines)
+  check(history.count == 3 && history[1].separate && history.allSatisfy { $0.waiting.isEmpty },
+    "重开只显示真实消息，不重放模型活动")
+  thread.accept(next, reply: "追问结果")
+  check(ResponseGroup.make(thread.lines).last?.id == rows.last?.id, "单独回复保留同一位置")
+  thread.lines.append(DiscussionLine("GPT", "从原对话添加"))
+  check(ResponseGroup.make(thread.lines).last?.first?.text == "从原对话添加", "配对补充消息保留原顺序")
+  let a = thread.begin([.gpt], "甲")[0]
+  let b = thread.begin([.gemini], "乙")[0]
+  thread.accept(b, reply: "乙的回答")
+  thread.accept(a, reply: "甲的回答")
+  let end = ResponseGroup.make(thread.lines)
+  check(end.suffix(4).compactMap { $0.first?.text } == [a.line.text, "甲的回答", b.line.text, "乙的回答"],
+    "两次点名单问乱序到达，仍跟原问题排列")
+}
+import Textual
+MainActor.assumeIsolated {
+  let source = #"""
+  #### 标题
+  说**“例子”**时，$\rho_{\mathcal{U}}\approx 0.8$。
+
+  | 名称 | 数值 | 来源 |
+  | :--- | ---: | :--: |
+  | **样本** | 12 | [原文](https://example.org) |
+  | 其他 | | 数据 |
+
+  - 一级
+    1. 子项
+
+  > 引用
+
+  ---
+
+  `x_y` 和 $\unknown{a}{b}$
+
+  ```txt
+  **保留** $x^2$
+  ```
+  """#
+  let equation = #"\[q\propto\frac{x_{\mathrm{ref}}+\Delta\ell}{Z(c)}\]"#
+  @MainActor func parse(_ text: String) -> AttributedString {
+    let parts = ReplyMarkdown(text).parts
+    guard parts.count == 1, case let .markdown(markup, parser) = parts[0] else {
+      preconditionFailure("应为连续 Markdown 正文")
+    }
+    return parser.attributedString(for: markup)
+  }
+  let parts = ReplyMarkdown("前文\n" + equation + "\n后文").parts
+  guard parts.count == 3, case let .display(raw, fraction) = parts[1] else {
+    preconditionFailure("紧邻正文的独立公式单独排版")
+  }
+  check(raw == equation && fraction.image.size.height > 30, "保留原文，SwiftMath 将分式排成上下两层")
+  check(Formula.render(equation, size: 19) === fraction, "同一字号的公式复用排版结果")
+  for raw in [#"$$\begin{pmatrix}a&b\\c&d\end{pmatrix}$$"#,
+              #"\[\begin{aligned}x&=1\\y&=2\end{aligned}\]"#] {
+    guard case let .display(original, formula) = ReplyMarkdown(raw).parts.first else {
+      preconditionFailure("矩阵和多行公式应交给 SwiftMath")
+    }
+    check(original == raw && formula.image.size.height > 30, "矩阵和多行公式")
+  }
+  let mathTable = parse(#"| \(x_i\) | $y$ |"# + "\n|---|---|\n| 1 | 2 |")
+  check(mathTable.runs.compactMap { $0.textual.attachment?.description } == [#"\(x_i\)"#, "$y$"],
+    "表格内的两种行内公式")
+  // A formula must survive exactly once, regardless of its Markdown context.
+  for expression in ["x_i", #"\frac{a}{b}"#, #"\alpha + \beta"#, #"\unknown{a}{b}"#] {
+    for formula in ["$\(expression)$", "\\(\(expression)\\)"] {
+      for template in ["前文 @ 后文", "- @", "> @", "**重点** @", "| A | B |\n|---|---|\n| @ | 1 |"] {
+        let parsed = parse(template.replacingOccurrences(of: "@", with: formula))
+        let attachments = parsed.runs.compactMap { $0.textual.attachment?.description }
+        let visible = String(parsed.characters)
+        let literal = visible.components(separatedBy: formula).count - 1
+        check(attachments.count + literal == 1 && attachments.allSatisfy { $0 == formula } &&
+          !visible.unicodeScalars.contains { $0.value >= 0xF0000 }, "公式完整显示或保留原文")
+      }
+    }
+  }
+  let prices = "从 $10 到 $20"
+  check(String(parse(prices).characters) == prices, "价格不识别为数学公式")
+  let result = parse(source)
+  let rawText = String(result.characters)
+  let intents = result.runs.flatMap { $0.presentationIntent?.components ?? [] }.map(\.kind)
+  check(intents.contains(.header(level: 4)) && intents.contains(.orderedList) &&
+    intents.contains(.unorderedList) && intents.contains(.blockQuote) && intents.contains(.thematicBreak),
+    "标题、嵌套列表、引用和分隔符")
+  check(result.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true } &&
+    rawText.contains("说“例子”时") && result.runs.compactMap { $0.textual.attachment?.description } ==
+    [#"$\rho_{\mathcal{U}}\approx 0.8$"#], "中文加粗和行内公式")
+  check(intents.contains { if case .table(let columns) = $0 { return columns[1].alignment == .right }; return false }
+    && result.runs.contains { $0.link?.host == "example.org" } && rawText.contains("\u{200B}"), "表格空格、列对齐和链接")
+  check(rawText.contains(#"x_y 和 $\unknown{a}{b}$"#) && rawText.contains("**保留** $x^2$"),
+    "未支持的公式和代码保持原文")
+  check(parse("![图片](https://example.org/p.png)").runs.allSatisfy { $0.imageURL == nil }, "禁止加载远程图片")
+  for literal in [#"`$x$`"#, "~~~swift\n$x$\n~~~", "```txt\n$x$", "    $x$"] {
+    let code = parse(literal)
+    check(code.runs.allSatisfy { $0.textual.attachment == nil } && String(code.characters).contains("$x$"),
+      "代码区域的美元符号保持原文")
+  }
+}
+
 let plain = pairRoom.begin([.gpt], "请继续")[0]
-check(plain.body == "请继续" && plain.prompt == plain.marker + "\n请继续", "无新增消息仅发送原文，原生端保留标记")
+check(plain.body == "【第 3 轮 · 我】\n请继续" && plain.prompt == plain.marker + "\n" + plain.body, "单问也带全局轮次，原生端保留标记")
 let firstForGemini = DiscussionLine("GPT", "已有背景")
 var separate = Discussion([firstForGemini])
 let g1 = separate.begin([.gpt], "第一次")[0]
@@ -188,6 +378,49 @@ check(codexSetting(["model": "gpt-6.3-astra"]) == "6.3 Astra", "不推测档位"
 check(agSetting("Select model, current: Gemini 4 Neon High") == "4 Neon · High", "Gemini 原生档位")
 check(agSetting("Select model, current: Gemini 4 Neon (XHigh)") == "4 Neon · XHigh", "Gemini 独立档位")
 check(agSetting("Gemini 4 Neon High") == nil, "忽略普通对话里的模型名")
+do {
+  let panel = RelayWindow(title: "Relay", resizable: true)
+  panel.styleMask.insert(.fullSizeContentView)
+  let area = (panel.screen ?? NSScreen.main)!.visibleFrame
+  let original = area.insetBy(dx: 90, dy: 70)
+  panel.setFrame(original, display: false)
+  let drag = TitleDragArea.Surface(frame: NSRect(x: 0, y: 0, width: 300, height: 50))
+  panel.contentView = drag
+  let tap = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],
+    timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
+    clickCount: 2, pressure: 1)!
+  drag.mouseDown(with: tap)
+  check(panel.isZoomed, "标题栏双击放大")
+  drag.mouseDown(with: tap)
+  check(panel.frame == original, "再次双击恢复原尺寸和位置")
+}
+do {
+  var discussion = Discussion([])
+  let old = discussion.begin(Participant.allCases, "第一问")
+  for q in old { discussion.accept(q, reply: "旧回答") }
+  let current = discussion.begin(Participant.allCases, "第二问")
+  for q in current { discussion.accept(q, reply: String(repeating: "长回复", count: 3000)) }
+  let rows = ResponseGroup.make(discussion.lines)
+  let start = ResponseGroup.pageStart(rows, before: rows.count)
+  check(start == 2 && rows[start].id == .message(current[0].line.id), "超长并排回答保留对应提问")
+  check(ResponseGroup.pageStart(rows, before: start) == 0, "上翻能读到首轮")
+  let short = ResponseGroup.make((0..<1200).map { DiscussionLine("我", String($0)) })
+  check(ResponseGroup.pageStart(short, before: short.count) == 1176, "短消息分页有界")
+  check(ResponseGroup.pageStart([], before: 0) == 0, "空消息分页")
+  let room = Room(fixture, [])
+  room.pending[.gpt] = Pending(question: current[0])
+  let slot = room.pending[.gpt]!
+  final class Flag: @unchecked Sendable { var value = false }
+  let refreshed = Flag()
+  withObservationTracking {
+    _ = ResponseGroup.make(room.discussion.lines, pending: room.pending)
+  } onChange: { refreshed.value = true }
+  room.input = "输入中"
+  slot.phase = .writing
+  check(!refreshed.value && room.pending[.gpt]?.phase == .writing, "输入和运行阶段不触发历史重排")
+  room.pending[.gpt] = nil
+  check(refreshed.value, "回答完成会刷新历史")
+}
 let notebook = NSSize(width: 1470, height: 923)
 check(ReadingWindow.discussion.initialSize(notebook) == notebook, "笔记本完整可用区域")
 check(ReadingWindow.picker.initialSize(notebook).height > 800, "摘录窗口高度")
@@ -378,6 +611,112 @@ check(nativeStatus == nil, "配对对话不读其他问题的进度")
 _ = try codexReply([activeNative], question: first[0], activity: { nativeStatus = $0 })
 check(nativeStatus == .editing, "匹配到原生问题才报告阶段")
 
+// Every send gets one durable number. Retracting an earlier unconfirmed send cannot
+// renumber a turn the other model has already seen.
+do {
+  var d = Discussion([])
+  let lost = d.begin([.gpt], "未确认")[0]
+  let second = d.begin([.gemini], "已收到")[0]
+  check(second.body.hasSuffix("【第 2 轮 · 我】\n已收到") && !second.body.contains("未确认"),
+    "未确认的内容不共享，编号保留")
+  d.accept(second, reply: "已完成")
+  d.discard(lost)
+  d = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
+  let third = d.begin(Participant.allCases, "一起问", explicit: false)
+  check(third.allSatisfy { $0.body.hasSuffix("【第 3 轮 · 我】\n一起问") && $0.line.text == "一起问" },
+    "重开后两端共用原顺序，编号不进入聊天正文")
+  check(third[0].body.contains("【第 2 轮 · Gemini】\n> 已完成")
+    && !third[0].body.contains("第 1 轮"), "补历史不受删除影响")
+  d.discard(third[0])
+  let fourth = d.begin([.gemini], "再发")[0]
+  check(fourth.line.turnNumber == 4, "未确认任务被移除后不复用旧编号")
+}
+
+// An old recipient did not see a turn label, so keep quoting that original question.
+do {
+  var d = Discussion([DiscussionLine("我", "导入的背景")])
+  let first = d.begin(Participant.allCases, "旧版共同问题", explicit: false)
+  d.accept(first[0], reply: "旧版甲答")
+  d.accept(first[1], reply: "旧版乙答")
+  var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(d)) as! JSON
+  json.removeValue(forKey: "lastIssuedTurn")
+  var lines = json["lines"] as! [JSON]
+  lines[1].removeValue(forKey: "turnNumber")
+  json["lines"] = lines
+  let old = try JSONSerialization.data(withJSONObject: json)
+  d = try JSONDecoder().decode(Discussion.self, from: old)
+  d.sharing = false
+  let second = d.begin(Participant.allCases, "新版共同问题", explicit: false)
+  check(second.allSatisfy { $0.body == "【第 2 轮 · 我】\n新版共同问题" }, "旧记录续号，导入内容不占轮次")
+  d.accept(second[0], reply: "新版甲答")
+  d.accept(second[1], reply: "新版乙答")
+  d.sharing = true
+  let joined = d.begin([.gpt], "请比较")[0]
+  check(joined.body.contains("【第 1 轮 · 我的原问题】\n> 旧版共同问题\n【第 1 轮 · Gemini】\n> 旧版乙答")
+    && joined.body.contains("【第 2 轮 · Gemini】\n> 新版乙答")
+    && !joined.body.contains("新版共同问题") && joined.body.hasSuffix("【第 3 轮 · 我】\n请比较"),
+    "旧版已知问题补原题，新版已知问题仅引用轮次")
+}
+
+// Reconnect by original turn, not by arrival order or matching user text.
+do {
+  var d = Discussion([DiscussionLine("我", "从客户端添加的背景")])
+  d.sharing = false
+  let a = d.begin(Participant.allCases, "你同意吗？", explicit: false)
+  d.accept(a[0], reply: "甲的判断")
+  let b = d.begin([.gpt], "理由？\n请举例。")[0]
+  d.accept(b, reply: "甲的理由")
+  d.accept(a[1], reply: "乙的判断")
+  let c = d.begin(Participant.allCases, "你同意吗？", explicit: false)
+  d.accept(c[1], reply: "乙的新判断")
+  d.accept(c[0], reply: "甲的新判断")
+  d = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
+  d.sharing = true
+  let requests = d.begin(Participant.allCases, "现在比较", explicit: false)
+  let toGPT = requests[0].body
+  let toGemini = requests[1].body
+  check(toGPT.contains("【第 1 轮 · Gemini】\n> 乙的判断")
+    && toGPT.contains("【第 3 轮 · Gemini】\n> 乙的新判断")
+    && !toGPT.contains("你同意吗？") && !toGPT.contains("第 2 轮") && !toGPT.contains("甲的理由"), "相同问题按 ID 区分，迟到的回答不重复引用")
+  check(toGemini.contains("【第 2 轮 · 我的原问题】\n> @GPT 理由？\n> 请举例。\n【第 2 轮 · GPT】\n> 甲的理由")
+    && toGemini.components(separatedBy: "理由？").count == 2
+    && !toGemini.contains("你同意吗？") && toGemini.hasSuffix("【第 4 轮 · 我】\n现在比较"), "未见过的单问只引用一次，原问题保留换行")
+  check(!requests[1].shared.contains(a[1].line.id) && requests[1].shared.contains(b.line.id),
+    "已知问题只用于定位，不重复算作新送达")
+  d.accept(requests[1], reply: "比较完毕")
+  let next = d.begin([.gemini], "再看")[0]
+  check(next.body == "【第 5 轮 · 我】\n再看", "补发完成后不再重复问答")
+}
+
+do {
+  var d = Discussion([])
+  d.sharing = false
+  let a = d.begin([.gpt], "先问")[0]
+  let b = d.begin([.gemini], "后问")[0]
+  d.recordChoice(.gpt, prompt: card, answers: ["选项A"], for: a.line.id)
+  d.accept(b, reply: "先返回")
+  d.accept(a, reply: "后返回")
+  d.sharing = true
+  let history = d.begin([.gemini], "继续")[0].body
+  check(history.hasSuffix("【第 3 轮 · 我】\n继续"), "模型的选项不占新轮次")
+  check(history.contains("第 1 轮 · 我的原问题】\n> @GPT 先问\n【第 1 轮 · GPT 追问】")
+    && history.contains("【第 1 轮 · 我的选择】\n> 选项A\n【第 1 轮 · GPT】\n> 后返回")
+    && !history.contains("后问"), "插入的选择题随原问题，单问晚到也不串题")
+}
+
+do {
+  var d = Discussion([])
+  d.sharing = false
+  let image = URL(fileURLWithPath: "/tmp/photo-tests/sample-proof.png")
+  let qs = d.begin(Participant.allCases, "", explicit: false, files: [image], inlineImages: true)
+  d.accept(qs[1], reply: "图中有字")
+  d.accept(qs[0], reply: "图中是 A")
+  d.sharing = true
+  let request = d.begin([.gpt], "对照")[0]
+  check(request.body.contains("【第 1 轮 · Gemini】\n> 图中有字")
+    && !request.body.contains(image.lastPathComponent) && request.images.isEmpty, "原图已见，只引用轮次，不重新附加")
+}
+
 // Switching only changes future requests, including when answers arrive out of order.
 do {
   let source = DiscussionLine("GPT", "导入材料 /tmp/mock-attachment.pdf")
@@ -386,15 +725,15 @@ do {
   check(try JSONDecoder().decode(Discussion.self, from: previous).sharing, "旧会话默认共享")
   d.sharing = false
   let both = d.begin(Participant.allCases, "只发这个问题", explicit: false)
-  check(both.allSatisfy { $0.body == "只发这个问题" && $0.shared == [$0.line.id] }, "关闭时首问无背景、导入内容或附件")
+  check(both.allSatisfy { $0.body == "【第 1 轮 · 我】\n只发这个问题" && $0.shared == [$0.line.id] }, "关闭时首问无背景、导入内容或附件")
   d.accept(both[0], reply: "GPT自己的判断")
-  d.recordChoice(.gemini, prompt: card, answers: ["选项回答"])
+  d.recordChoice(.gemini, prompt: card, answers: ["选项回答"], for: both[1].line.id)
   d.accept(both[1], reply: "Gemini自己的判断")
   let privateQ = d.begin([.gpt], "单独追问")[0]
-  check(privateQ.body == "单独追问", "关闭共享不转发选择题和另一端回答")
+  check(privateQ.body == "【第 2 轮 · 我】\n单独追问", "关闭共享不转发选择题和另一端回答")
   d.accept(privateQ, reply: "单独回复")
   let followUp = d.begin([.gemini], "继续")[0]
-  check(followUp.prompt == followUp.marker + "\n继续", "原生目标也只收到当前问题")
+  check(followUp.prompt == followUp.marker + "\n【第 3 轮 · 我】\n继续", "原生目标也只收到当前问题")
   d.sharing = true
   d.accept(followUp, reply: "晚到回复")
   check(!d.didReceive(source.id, .gemini), "开启不追认先前未传递的内容")
@@ -408,7 +747,7 @@ do {
   d.accept(catchup[0], reply: "第一位的总结")
   check(d.didReceive(source.id, .gemini) && d.lines[0].sentWith == catchup[1].line.id, "关掉也保留在途确认")
   let fresh = d.begin([.gpt], "分开")[0]
-  check(fresh.body == "分开", "再次关闭后暂停补齐")
+  check(fresh.body == "【第 5 轮 · 我】\n分开", "再次关闭后暂停补齐")
   d.accept(fresh, reply: "又一轮")
   d.sharing = true
   let resumed = d.begin([.gemini], "回到原题")[0]
@@ -432,8 +771,8 @@ do {
         "发送时记录开关，旧消息、回复不标记，切换和重开后保持")
   check(qs.allSatisfy { $0.line.text.isEmpty && $0.images == [image] && $0.body.contains("无需调用工具") },
         "独立纯图片双问带图，默认直接看图")
-  check(follow[0].body.contains("空白") && last[0].body == "单问", "独立标记不进入请求")
-  check(d.begin([.gemini], "检查像素", files: [image], inlineImages: true)[0].body == "检查像素",
+  check(follow[0].body.contains("空白") && last[0].body == "【第 3 轮 · 我】\n单问", "切换共享不影响编号")
+  check(d.begin([.gemini], "检查像素", files: [image], inlineImages: true)[0].body == "【第 4 轮 · 我】\n检查像素",
         "有文字时保留原问题")
 }
 
