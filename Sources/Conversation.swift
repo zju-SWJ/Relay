@@ -416,6 +416,12 @@ private struct QuestionRow: View {
           }
         }.padding(.horizontal, 15).padding(.vertical, 11)
           .background(Color.blue.opacity(scheme == .dark ? 0.23 : 0.10), in: RoundedRectangle(cornerRadius: 18))
+          .overlay {
+            if room.searchMatch == line.id {
+              RoundedRectangle(cornerRadius: 18).strokeBorder(Color.accentColor, lineWidth: 1.5)
+                .allowsHitTesting(false)
+            }
+          }
       }
       if unconfirmed {
         Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
@@ -569,6 +575,14 @@ struct ResponseGroup: Identifiable {
 }
 
 private extension View {
+  func searchHighlight(_ selected: Bool) -> some View {
+    background {
+      if selected {
+        RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.09)).padding(-6)
+      }
+    }
+  }
+
   // Draw into the existing gutters. A receipt must never reflow the answer.
   func replyOutline(_ receipt: Receipt?) -> some View {
     overlay {
@@ -748,16 +762,15 @@ struct ReplyStart: PreferenceKey {
 }
 
 private struct TrackReplyStart: ViewModifier {
-  @State private var start: CGFloat?
-
   func body(content: Content) -> some View {
-    content.onGeometryChange(for: CGFloat?.self) { proxy in
-      guard let viewport = proxy.bounds(of: .scrollView),
-        ReplyStart.canJump(height: proxy.size.height, visibleTop: viewport.minY)
-      else { return nil }
-      return proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded()
-    } action: { start = $0 }
-    .preference(key: ReplyStart.self, value: start)
+    content.background {
+      GeometryReader { proxy in
+        let top = proxy.bounds(of: .scrollView)?.minY ?? 0
+        Color.clear.preference(key: ReplyStart.self,
+          value: ReplyStart.canJump(height: proxy.size.height, visibleTop: top)
+            ? proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded() : nil)
+      }
+    }
   }
 }
 
@@ -776,6 +789,7 @@ private struct TranscriptRows: View {
   }
   @State private var restoring: ReadingPosition?
   @State private var steppedTo: UUID?
+  @State private var replyStart: CGFloat?
   private var updateHeight: CGFloat { room.discussion.unreadFollowUps?.first == nil ? 0 : 24 }
   private var bottomInset: CGFloat { composerHeight + updateHeight }
 
@@ -801,7 +815,7 @@ private struct TranscriptRows: View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
-        AnswerRow(line: answer).id(answer.id)
+        AnswerRow(line: answer).searchHighlight(room.searchMatch == answer.id).id(answer.id)
         ForEach(updates) { update in
           if let date = update.addedAt {
             let setting = update.setting.flatMap { $0 == answer.setting ? nil : " · " + $0 } ?? ""
@@ -809,7 +823,8 @@ private struct TranscriptRows: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           if !update.text.isEmpty {
-            ResponseBody(text: update.text, sourceID: update.id).equatable().id(update.id)
+            ResponseBody(text: update.text, sourceID: update.id).equatable()
+              .searchHighlight(room.searchMatch == update.id).id(update.id)
           }
           if let files = update.files { AttachmentStrip(files: files, reply: true) }
         }
@@ -843,7 +858,7 @@ private struct TranscriptRows: View {
     if case .message = group.id, let line = group.first {
       let receipt = room.receipt(for: line)
       VStack(alignment: .leading, spacing: 10) {
-        AnswerRow(line: line)
+        AnswerRow(line: line).searchHighlight(room.searchMatch == line.id)
         footer(line, receipt: receipt)
       }.replyOutline(receipt).modifier(MessageHover()).modifier(TrackReplyStart())
     } else if sideBySide && models.count == 2 {
@@ -875,6 +890,11 @@ private struct TranscriptRows: View {
         .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
     }.buttonStyle(.plain).help(title).accessibilityLabel(title)
   }
+  private func jumpToReply(_ start: CGFloat) {
+    following = false
+    position.scrollTo(y: max(0, start - 12))
+  }
+
   private func latest() {
     steppedTo = nil
     following = true
@@ -968,13 +988,15 @@ private struct TranscriptRows: View {
       .onChange(of: following) { _, enabled in
         if enabled { restoring = nil; room.readingPosition = nil }
       }
-      .onChange(of: room.questionStep) { _, step in
-        guard let step else { return }
-        room.questionStep = nil
+      .onPreferenceChange(ReplyStart.self) { replyStart = $0 }
+      .onRelayCommand { action in
+        if action == .replyStart, let replyStart { jumpToReply(replyStart) }
+        if action == .latest { latest() }
+        guard action == .previous || action == .next else { return }
         let anchor = steppedTo.map(ResponseGroup.ID.message) ?? room.readingPosition?.row
-        if let id = ResponseGroup.adjacentQuestion(rows, from: anchor, forward: step > 0) {
+        if let id = ResponseGroup.adjacentQuestion(rows, from: anchor, forward: action == .next) {
           room.searchJump = id
-        } else if step > 0 { latest() }
+        } else if action == .next { latest() }
       }
       .onChange(of: room.searchJump, initial: true) { _, id in
         guard let id else { return }
@@ -1017,13 +1039,10 @@ private struct TranscriptRows: View {
             .modifier(TranscriptScrollerInset()).allowsHitTesting(false)
         }
       }
-      .overlayPreferenceValue(ReplyStart.self, alignment: .bottom) { start in
+      .overlay(alignment: .bottom) {
         VStack(spacing: 6) {
-          if let start {
-            jumpButton("arrow.up", "回到本条回答开头") {
-              following = false
-              position.scrollTo(y: max(0, start - 12))
-            }
+          if let replyStart {
+            jumpButton("arrow.up", "回到本条回答开头") { jumpToReply(replyStart) }
           }
           if !following {
             jumpButton("arrow.down", "回到最新消息", action: latest)
@@ -1236,6 +1255,11 @@ struct RoomView: View {
         .fixedSize().offset(x: 13, y: -CGFloat(19 + 41 * q.options.count))
     }
   }
+  private func toggleSharing() {
+    room.toggleSharing()
+    editing = true
+  }
+
   private var sharingButtons: some View {
     let on = room.discussion.sharing
     let hint = on
@@ -1252,10 +1276,7 @@ struct RoomView: View {
           SharingPreview(discussion: room.discussion,
             target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
         }
-      Button {
-        room.toggleSharing()
-        editing = true
-      } label: {
+      Button(action: toggleSharing) {
         SharingGlyph(progress: on ? 1 : 0)
           .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
       }.help(hint).accessibilityLabel("共享对话")
@@ -1394,6 +1415,10 @@ struct RoomView: View {
       composer.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
     }.background(paper)
       .onAppear { editing = true }
+      .onRelayCommand { action in
+        if action == .sharing { toggleSharing() }
+        if action == .preview { previewing.toggle() }
+      }
       .onChange(of: room.focusDraft) { _, requested in
         if requested {
           room.focusDraft = false

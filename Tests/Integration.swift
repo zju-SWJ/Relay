@@ -1,4 +1,57 @@
 import SwiftUI
+do {
+  let suite = "RelayKeys-\(UUID().uuidString)"
+  let defaults = UserDefaults(suiteName: suite)!
+  let initial = keyBindings
+  defer {
+    defaults.removePersistentDomain(forName: suite)
+    keyBindings = initial
+  }
+  let custom = Chord(kVK_ANSI_T, controlKey | optionKey, "T")
+  try custom.save(defaults)
+  keyBindings = ShortcutMap.load(defaults)
+  check(keyBindings[.forward] == custom, "原来的转发键继续生效")
+  check(keyBindings.workspaceAction(for: custom) == nil, "在主窗口不触发转发")
+  check(RelayAction.sections.flatMap { $0.1 } == RelayAction.allCases, "所有操作都能在设置页找到")
+  for action in RelayAction.allCases where action != .forward {
+    check(keyBindings.workspaceAction(for: action.standard) == action && !action.standard.reserved,
+      "默认快捷键唯一且不占用编辑键：\(action.title)")
+  }
+
+  let panel = RelayWindow(title: "快捷键测试")
+  func press(_ code: Int, _ text: String, _ flags: NSEvent.ModifierFlags = [.command]) -> NSEvent {
+    NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+      windowNumber: panel.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+      isARepeat: false, keyCode: UInt16(code))!
+  }
+  let settings = KeySettings()
+  settings.record(.search)
+  for badKey in [press(kVK_ANSI_N, "n"), press(kVK_ANSI_C, "c"), press(kVK_ANSI_Z, "Z", [.command, .shift]),
+    press(kVK_ANSI_K, "k", [])] {
+    check(settings.handle(badKey) == nil && !settings.warning.isEmpty && settings.recording == .search,
+      "拒绝重复、系统编辑键和单字母，继续录制")
+  }
+  _ = settings.handle(press(kVK_Escape, "", []))
+  check(settings.recording == nil && settings.draft == keyBindings, "Esc 取消录制")
+  settings.record(.search)
+  let search = press(kVK_ANSI_K, "k")
+  _ = settings.handle(search)
+  check(settings.recording == nil && settings.draft[.search].title == "⌘K", "录制新的搜索键")
+  check(keyBindings[.search] == RelayAction.search.standard, "保存前不改变当前按键")
+  try settings.draft.save(defaults)
+  keyBindings = ShortcutMap.load(defaults)
+  check(keyBindings == settings.draft && keyBindings[.forward] == custom, "保存后同时恢复主窗口键和转发键")
+  var received: [RelayAction] = []
+  panel.commandHandler = { received.append($0) }
+  _ = panel.performKeyEquivalent(with: press(kVK_ANSI_F, "f"))
+  check(panel.performKeyEquivalent(with: search) && received == [.search], "只有新键触发搜索")
+  panel.sendEvent(press(kVK_ANSI_G, "g", [.command, .control]))
+  check(received == [.search, .sharing], "直接派发按键只切换一次共享")
+  settings.reset()
+  try settings.draft.save(defaults)
+  check(ShortcutMap.load(defaults) == ShortcutMap(), "恢复全部默认快捷键")
+}
+
 var menuBuildCount = 0
 let observer = NotificationCenter.default.addObserver(
   forName: NSMenu.didAddItemNotification, object: menu, queue: nil
@@ -28,6 +81,11 @@ do {
   let scopedSearch = history.messageSearch(currentOnly: true)
   check(scopedSearch.sources.map(\.id) == [active.id] && scopedSearch.sources.first?.live?.count == 1,
     "只查当前对话时跳过归档和其他对话")
+  var scopedHits: [MessageMatch]?
+  Task { @MainActor in scopedHits = await scopedSearch.matches("searchkey", limit: .max) }
+  check(waitUntil { scopedHits != nil } && scopedHits?.map(\.roomID) == [active.id],
+    "当前对话查找不返回其他对话里的同名结果")
+  check(active.searchJump == nil && history.rooms[old.id] == nil, "搜索本身不切换对话或打开归档")
   let search = history.messageSearch()
   var results: [MessageMatch]?
   Task { @MainActor in results = await search.matches("searchkey", limit: 10) }
@@ -66,6 +124,8 @@ do {
   check(menu?.items.filter { $0.target === panel }.map(\.title) == ["引用"], "只添加一个引用操作")
   check(menu?.items.contains(where: { $0.action == #selector(NSText.copy(_:)) }) == true,
     "引用菜单保留系统复制选项")
+  check(menu?.item(withTitle: "引用")?.keyEquivalent == keyBindings[.quote].label.lowercased(),
+    "引用菜单展示当前快捷键")
   let add = menu?.item(withTitle: "引用")?.representedObject as? (UUID, UUID)
   check(add?.0 == room.id && add?.1 == line.id, "引用只绑定群聊和原回答")
   room.input = "@Gemini "

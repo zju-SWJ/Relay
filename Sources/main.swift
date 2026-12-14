@@ -329,7 +329,8 @@ func status(_ line: String, _ symbol: String = "⇄") {
 
 let codexID = "com.openai.codex"
 let agID = "com.google.antigravity"
-var shortcut = Chord.load()
+var keyBindings = ShortcutMap.load()
+var shortcut: Chord { keyBindings[.forward] }
 var editingKeys = false
 var ready: String { "Relay" }
 struct Skip: Error {}
@@ -430,7 +431,8 @@ final class PairControls: NSObject, NSApplicationDelegate {
     groups.syncPairs()
     let open = menu.addItem(withTitle: "打开 Relay", action: #selector(openWorkspace), keyEquivalent: "")
     open.target = self
-    let fresh = menu.addItem(withTitle: "新建群聊…", action: #selector(openIndependent), keyEquivalent: "n")
+    let fresh = menu.addItem(withTitle: "新建群聊…", action: #selector(openIndependent), keyEquivalent: "")
+    keyBindings[.newChat].apply(to: fresh)
     fresh.target = self
     menu.addItem(.separator())
     let management = NSMenu()
@@ -701,7 +703,9 @@ func installMainMenu() {
   application.addItem(withTitle: "退出 Relay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
   let file = submenu("文件")
-  file.addItem(withTitle: "新对话…", action: #selector(PairControls.openIndependent), keyEquivalent: "n").target = controls
+  let fresh = file.addItem(withTitle: "新对话…", action: #selector(PairControls.openIndependent), keyEquivalent: "")
+  keyBindings[.newChat].apply(to: fresh)
+  fresh.target = controls
   file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
   let edit = submenu("编辑")
   edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")

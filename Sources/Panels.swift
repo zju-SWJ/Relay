@@ -52,7 +52,7 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     if !isZoomed { hasRestoreFrame = true }
     super.zoom(sender)
   }
-  var commandHandler: ((String) -> Bool)?
+  var commandHandler: ((RelayAction) -> Void)?
   var composingRoom: (() -> Room?)?
   // Textual 0.5 builds its own AppKit menu and consumes rightMouseDown.
   // Extend only that menu, preserving its selection hit testing and copy action.
@@ -68,23 +68,47 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     menu.addItem(.separator())
     let item = menu.addItem(withTitle: "引用", action: #selector(quoteAnswer(_:)), keyEquivalent: "")
     item.target = self
+    keyBindings[.quote].apply(to: item)
     item.representedObject = (room.id, sourceID)
     return menu
   }
 
   @objc private func quoteAnswer(_ item: NSMenuItem) {
     guard let room = composingRoom?(), let (id, sourceID) = item.representedObject as? (UUID, UUID),
-      room.id == id, let view = firstResponder as? NSView,
-      String(reflecting: type(of: view)) == "Textual.NSTextInteractionView"
-    else { return }
+      room.id == id else { return }
+    quoteSelection(in: room, sourceID: sourceID)
+  }
+
+  private func quoteSelection(in room: Room, sourceID: UUID? = nil) {
+    guard let view = firstResponder as? NSView, let contentView,
+      String(reflecting: type(of: view)) == "Textual.NSTextInteractionView",
+      view.isDescendant(of: contentView) else { return }
+    let center = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    guard let source = sourceID ?? ReplySource.find(in: contentView, at: center) else { return }
     if let text = copiedSelection(on: .general, copy: {
-      NSApp.sendAction(#selector(NSText.copy(_:)), to: view, from: item)
+      NSApp.sendAction(#selector(NSText.copy(_:)), to: view, from: self)
     }) {
-      room.quoteSelection(text, from: sourceID)
+      room.quoteSelection(text, from: source)
     }
   }
 
+  private func handleShortcut(_ event: NSEvent) -> Bool {
+    guard event.type == .keyDown, let commandHandler, attachedSheet == nil, !editingKeys,
+      (firstResponder as? NSTextView)?.hasMarkedText() != true,
+      let chord = Chord.capture(event), let action = keyBindings.workspaceAction(for: chord)
+    else { return false }
+    if event.isARepeat && action != .previous && action != .next { return true }
+    if action == .quote {
+      if let room = composingRoom?() { quoteSelection(in: room) }
+    } else {
+      commandHandler(action)
+    }
+    return true
+  }
+
   override func sendEvent(_ event: NSEvent) {
+    // Control or Option shortcuts can arrive as keyDown without a menu equivalent.
+    if event.type == .keyDown, handleShortcut(event) { return }
     if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
       let menu = selectionMenu(for: event), let view = firstResponder as? NSView {
       NSMenu.popUpContextMenu(menu, with: event, for: view)
@@ -154,8 +178,12 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     return false
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
-      let key = event.charactersIgnoringModifiers, commandHandler?(key) == true { return true }
+    if handleShortcut(event) { return true }
+    if commandHandler != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command] {
+      if event.charactersIgnoringModifiers == "w" { performClose(nil); return true }
+      if event.charactersIgnoringModifiers == "v", let room = composingRoom?(), room.composing,
+        room.pasteAttachments(.general) { return true }
+    }
     if firstResponder is NSTextView,
       event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
       let key = event.charactersIgnoringModifiers,

@@ -660,7 +660,7 @@ struct MentionQuery: Equatable {
   var fileProblem = ""
   var composing = false
   var searchJump: UUID?
-  var questionStep: Int?
+  var searchMatch: UUID?
   @ObservationIgnored var readingPosition: ReadingPosition?
   var focusDraft = false
 
