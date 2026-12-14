@@ -296,7 +296,8 @@ struct IndependentSetup: View {
             }.frame(height: 32)
           }
         }.padding(.horizontal, 12)
-      }.frame(height: CGFloat(32 * max(1, min(3, folders.count))))
+      }.frame(maxWidth: .infinity)
+        .frame(height: CGFloat(32 * max(1, min(3, folders.count))))
         .overlay { if folders.isEmpty { Text("可一次选择多个文件夹").foregroundStyle(.secondary) } }
         .padding(.vertical, 6).background(
           Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
