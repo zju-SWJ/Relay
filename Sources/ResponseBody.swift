@@ -177,6 +177,24 @@ private struct ReplyHeading: StructuredText.HeadingStyle {
   }
 }
 
+// Keep code in the surrounding selection surface. A nested horizontal scroll
+// view intercepts drags on macOS, even when the block fits the column.
+private struct ReplyCodeBlock: StructuredText.CodeBlockStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+    configuration.label
+      .textual.lineSpacing(.fontScaled(0.39))
+      .textual.fontScale(0.882)
+      .monospaced()
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.vertical, 8).padding(.horizontal, 14)
+      .background(Color.primary.opacity(0.045), in: shape)
+      .overlay { shape.strokeBorder(Color(nsColor: .gridColor)).allowsHitTesting(false) }
+      .textual.blockSpacing(.fontScaled(top: 0.88))
+  }
+}
+
 private struct ReplyCell: StructuredText.TableCellStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label.font(.system(size: 14, weight: configuration.row == 0 ? .semibold : .regular))
@@ -222,6 +240,7 @@ struct ResponseBody: View, Equatable {
       .textual.paragraphStyle(ReplyParagraph())
       .textual.headingStyle(ReplyHeading())
       .textual.blockQuoteStyle(.gitHub)
+      .textual.codeBlockStyle(ReplyCodeBlock())
       .textual.tableCellStyle(ReplyCell())
       .textual.tableStyle(ReplyTable())
       .textual.textSelection(.enabled)

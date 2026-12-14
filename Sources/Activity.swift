@@ -14,6 +14,18 @@ enum ActivityPhase: String {
   case compacting = "正在整理上下文"
   case asking = "等你选择"
 
+  var activityLabel: String? {
+    switch self {
+    case .running: return "运行命令"
+    case .editing: return "修改文件"
+    case .reading: return "读取文件"
+    case .searching: return "搜索"
+    case .tools: return "使用工具"
+    case .compacting: return "整理上下文"
+    case .sending, .waiting, .thinking, .writing, .asking: return nil
+    }
+  }
+
   static func codex(_ item: JSON) -> Self? {
     switch item["type"] as? String {
     case "reasoning": return .thinking
@@ -21,6 +33,7 @@ enum ActivityPhase: String {
     case "commandExecution": return .running
     case "fileChange": return .editing
     case "webSearch": return .searching
+    case "imageGeneration", "imageView": return .tools
     case "contextCompaction": return .compacting
     case "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "subAgentActivity": return .tools
     default: return nil
@@ -34,6 +47,8 @@ enum ActivityPhase: String {
       if let status = update["status"] as? String, ["completed", "failed"].contains(status) {
         return .waiting
       }
+      // ACP may send progress-only deltas without repeating the tool kind.
+      if update["sessionUpdate"] as? String == "tool_call_update", update["kind"] == nil { return nil }
       switch update["kind"] as? String {
       case "execute": return .running
       case "edit": return .editing
@@ -226,6 +241,38 @@ private extension ActivityPhase {
   }
 }
 
+private struct RecentActivities: View {
+  let steps: [LivePhase.Step]
+  @State private var expanded = false
+  private let visibleCount = 4
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      if steps.count > visibleCount {
+        Button {
+          expanded.toggle()
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: expanded ? "chevron.up" : "chevron.down").frame(width: 18)
+            Text(expanded ? "收起" : "更早的动态（\(steps.count - visibleCount)）")
+          }
+        }.buttonStyle(.plain)
+      }
+      Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 7) {
+        ForEach(steps.suffix(expanded ? steps.count : visibleCount)) { step in
+          GridRow {
+            Image(systemName: step.phase.icon).frame(width: 18).accessibilityHidden(true)
+            Text(step.label)
+            Text(String(format: "+%d:%02d", step.second / 60, step.second % 60))
+              .monospacedDigit().font(.system(size: 12))
+              .help("从本轮发送到观察到该动作的时间")
+          }
+        }
+      }
+    }.font(.system(size: 13)).foregroundStyle(.secondary)
+  }
+}
+
 struct LiveActivity: View {
   let room: Room
   let model: Participant
@@ -254,6 +301,12 @@ struct LiveActivity: View {
         ReplyHeader(model: model, setting: slot.setting)
       } else {
         Label("定时跟进", systemImage: "alarm").font(.callout).foregroundStyle(.secondary)
+      }
+      if slot.paused == nil, !slot.pastActivities.isEmpty {
+        RecentActivities(steps: slot.pastActivities).id(slot.token)
+      }
+      if slot.paused == nil {
+        StreamingBody(slot: slot)
       }
       if let message = slot.paused {
         Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

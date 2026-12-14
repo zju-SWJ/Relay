@@ -9,16 +9,16 @@ struct FollowUp: Codable {
 
   static let unchanged = "[RELAY_NO_UPDATE]"
 
-  static func delta(_ output: String, after previous: [DiscussionLine]) -> String {
+  static func delta(_ output: String, after previous: [DiscussionLine], streaming: Bool = false) -> String {
     var text = output.trimmingCharacters(in: .whitespacesAndNewlines)
     for line in previous {
       let prior = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-      if text == prior { return "" }
+      if text == prior || (streaming && prior.hasPrefix(text)) { return "" }
       if !prior.isEmpty && text.hasPrefix(prior + "\n") {
         text = String(text.dropFirst(prior.count)).trimmingCharacters(in: .whitespacesAndNewlines)
       }
     }
-    return text == unchanged ? "" : text
+    return text == unchanged || (streaming && unchanged.hasPrefix(text)) ? "" : text
   }
 
   func request(in discussion: Discussion) -> Question? {

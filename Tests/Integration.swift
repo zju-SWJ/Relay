@@ -121,6 +121,55 @@ for initial in Participant.allCases {
   try FileManager.default.removeItem(at: releaseFile)
 }
 
+do {
+  let r = Room(independent: mockConfig)
+  let q = r.discussion.begin([.gpt], "中止")[0]
+  r.pending[.gpt] = Pending(question: q, phase: .searching)
+  r.received(q)
+  r.pending[.gpt]?.phase = .waiting
+  let oldToken = r.pending[.gpt]!.token
+  check(r.pending[.gpt]?.pastActivities.count == 1, "停止前保留本轮动态")
+  r.stopJob(.gpt)
+  check(r.pending.isEmpty, "停止时移除本轮动态")
+  let next = r.discussion.begin([.gpt], "新一轮")[0]
+  r.pending[.gpt] = Pending(question: next)
+  r.report(.editing, for: .gpt, token: oldToken)
+  r.report(.waiting, for: .gpt, token: r.pending[.gpt]!.token)
+  check(waitUntil { r.pending[.gpt]?.phase == .waiting } && r.pending[.gpt]?.pastActivities.isEmpty == true,
+    "迟到的旧动态不能进入下一轮")
+  r.finish(next, reply: "完成")
+  groups.forget(r.id)
+}
+
+do {
+  let r = Room(independent: mockConfig)
+  let next = mockPath.appendingPathComponent("stream-next")
+  r.input = "STREAM_CHECK"
+  r.send()
+  check(waitUntil { r.pending[.gpt]?.preview == "GPT 第一段" && r.pending[.gemini]?.preview == "Gemini 第一段" },
+    "首段独立可见，不展示其他消息、思考或进度说明")
+  let archive = String(decoding: try JSONEncoder().encode(GroupRecord(r)!), as: UTF8.self)
+  var snapshot = r.discussion
+  check(!archive.contains("第一段") && !snapshot.begin([.gpt], "追问")[0].prompt.contains("第一段"),
+    "生成时保存与转发均不包含预览")
+  try Data().write(to: next)
+  check(waitUntil { Participant.allCases.allSatisfy { r.pending[$0]?.preview == $0.rawValue + " 第一段\n\n第二段" } },
+    "两边都在完成前拼接后续增量并保留换行")
+  try Data().write(to: releaseFile)
+  check(waitUntil { r.pending.isEmpty } && r.discussion.lines.count == 3
+    && r.discussion.lines.first { $0.speaker == "GPT" }?.text == "GPT 定稿"
+    && r.discussion.lines.first { $0.speaker == "Gemini" }?.text == "Gemini 第一段\n\n第二段",
+    "只保存一次最终回答，GPT 以完成事件的修订为准")
+  for file in [next, releaseFile] { try FileManager.default.removeItem(at: file) }
+  r.input = "@GPT STREAM_CHECK"
+  r.send()
+  check(waitUntil { r.pending[.gpt]?.preview == "GPT 第一段" }, "下一轮重新开始预览")
+  let beforeStop = r.discussion.lines.count
+  r.stopJob(.gpt)
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.16))
+  check(r.pending.isEmpty && r.discussion.lines.count == beforeStop, "中途停止不会把半段正文当作回答")
+}
+
 let double = Room(independent: mockConfig)
 groups.select(double)
 menuBuildCount = 0
@@ -129,6 +178,12 @@ double.send()
 check(waitUntil { double.sessions.count == 2 }, "双问送达")
 check(waitUntil { double.pending[.gpt]?.phase == .running && double.pending[.gemini]?.phase == .writing }, "两端运行阶段独立")
 check(double.discussion.lines.count == 1 && double.discussion.lines[0].report == nil, "中间事件不合并进消息")
+check(double.pending[.gpt]?.pastActivities.map(\.phase) == [.searching]
+  && double.pending[.gemini]?.pastActivities.map(\.phase) == [.reading],
+  "两端只显示本轮活动，不重复显示当前动作，忽略无关会话和无类型的工具增量")
+let liveArchive = String(decoding: try JSONEncoder().encode(GroupRecord(double)!), as: UTF8.self)
+check(!["PRIVATE_TOOL_DETAIL", "读取文件", "搜索", "pastActivities"].contains(where: liveArchive.contains)
+  && GroupRecord(double)!.restored().pending.isEmpty, "运行时保存不包含活动，重开无临时列表")
 let otherRoom = Room(independent: mockConfig)
 otherRoom.input = "另一条对话的草稿"
 groups.select(otherRoom)
@@ -154,7 +209,8 @@ check(gStats?.context?.cached == 18432 && gStats?.context?.output == 410 && gSta
 check(mStats?.context?.used == 13484 && mStats?.context?.capacity == 1048576 && mStats?.context?.input == nil, "ACP 窗口独立")
 var later = groups.active!.discussion
 let updateText = later.begin(Participant.allCases, "继续")[0].body
-check(!updateText.contains("258400") && !updateText.contains("13484"), "运行信息不会转发")
+check(!["258400", "13484", "读取文件", "搜索", "PRIVATE_TOOL_DETAIL"].contains(where: updateText.contains),
+  "运行信息不会转发")
 let older = Room(independent: mockConfig)
 older.lastActivity = Date.distantPast
 older.input = "测试旧窗口"

@@ -15,13 +15,76 @@ struct Icon {
     return path
   }
 
+  // The same paths draw both sizes. In a template, cut out the eyes and gap.
+  private static func spirit(in ctx: CGContext, center: CGPoint, scale: CGFloat, small: Bool, menu: Bool) {
+    ctx.saveGState()
+    defer { ctx.restoreGState() }
+    ctx.translateBy(x: center.x, y: center.y)
+    ctx.scaleBy(x: scale, y: scale)
+
+    let body = CGMutablePath()
+    func curve(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat, _ x: CGFloat, _ y: CGFloat) {
+      body.addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: a, y: b), control2: CGPoint(x: c, y: d))
+    }
+    body.move(to: CGPoint(x: -35, y: 23))
+    curve(-32, 10, -37, -34, 0, -34)
+    curve(37, -34, 32, 10, 35, 23)
+    curve(37, 34, 31, 37, 23, 32)
+    curve(12, 25, 12, 36, 0, 36)
+    curve(-12, 36, -12, 25, -23, 32)
+    curve(-31, 37, -37, 34, -35, 23)
+    body.closeSubpath()
+
+    let white = CGColor(gray: 1, alpha: 1)
+    if small {
+      if menu { ctx.setBlendMode(.clear) }
+      ctx.setStrokeColor(white)
+      ctx.setLineWidth((menu ? 10 : 6) / scale)
+      ctx.addPath(body)
+      ctx.strokePath()
+    }
+    ctx.addPath(body)
+    if menu {
+      ctx.setBlendMode(.normal)
+      ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+      ctx.fillPath()
+      ctx.setBlendMode(.clear)
+    } else {
+      ctx.clip()
+      paint(ctx, small: small)
+    }
+
+    let width: CGFloat = menu ? 12 : (small ? 11 : 9.5)
+    let height: CGFloat = menu ? 23 : (small ? 21 : 19)
+    ctx.setFillColor(white)
+    for offset: CGFloat in [-10, 10] {
+      let eye = CGRect(x: offset - (small ? 3 : 2) - width / 2, y: -3 - height / 2,
+        width: width, height: height)
+      ctx.addPath(CGPath(roundedRect: eye, cornerWidth: width / 2, cornerHeight: width / 2, transform: nil))
+      ctx.fillPath()
+    }
+  }
+
+  private static func paint(_ ctx: CGContext, small: Bool) {
+    let stops = small ? [0xad8bff, 0x8264ff, 0x5937f3] : [0x42bdff, 0x2180ff, 0x234ae6]
+    let colors = stops.map {
+      CGColor(srgbRed: CGFloat($0 >> 16) / 255, green: CGFloat($0 >> 8 & 255) / 255,
+        blue: CGFloat($0 & 255) / 255, alpha: 1)
+    }
+    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+      colors: colors as CFArray, locations: nil)!
+    ctx.drawLinearGradient(gradient, start: CGPoint(x: -24, y: -32), end: CGPoint(x: 24, y: 31),
+      options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+  }
+
   private static func render(_ size: Int, _ menu: Bool = false) -> Data {
+    let width = menu ? size * 20 / 18 : size
     let ctx = CGContext(
-      data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+      data: nil, width: width, height: size, bitsPerComponent: 8, bytesPerRow: 0,
       space: CGColorSpace(name: CGColorSpace.sRGB)!,
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    let scale = CGFloat(size) / (menu ? 84 : 124)
-    ctx.translateBy(x: CGFloat(size) / 2, y: CGFloat(size) / 2)
+    ctx.translateBy(x: CGFloat(width) / 2, y: CGFloat(size) / 2)
+    let scale = CGFloat(size) / (menu ? 82 : 124)
     ctx.scaleBy(x: scale, y: -scale)
     if !menu {
       ctx.saveGState()
@@ -34,7 +97,8 @@ struct Icon {
       ctx.drawPath(using: .fillStroke)
       ctx.restoreGState()
     }
-    RelayMark.draw(in: ctx, progress: 1, tint: menu ? CGColor(gray: 0, alpha: 1) : nil, compact: menu || size <= 64)
+    spirit(in: ctx, center: CGPoint(x: -12, y: -7), scale: 0.82, small: false, menu: menu)
+    spirit(in: ctx, center: CGPoint(x: 19, y: 16), scale: 0.59, small: true, menu: menu)
     return NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
   }
 

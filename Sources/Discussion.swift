@@ -454,20 +454,61 @@ struct Receipt {
 // Streaming progress is read by LiveActivity. A phase change should not rewrite the
 // pending dictionary and regroup every question in the transcript.
 @propertyWrapper @Observable final class LivePhase {
-  var wrappedValue: ActivityPhase
-  init(wrappedValue: ActivityPhase) { self.wrappedValue = wrappedValue }
+  struct Step: Identifiable {
+    let id = UUID()
+    let phase: ActivityPhase
+    let label: String
+    let second: Int
+  }
+
+  private let start = ContinuousClock.now
+  var elapsed: TimeInterval {
+    let duration = start.duration(to: .now).components
+    return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+  }
+
+  var preview = ""
+  private(set) var past: [Step] = []
+  private var current: Step?
+  var wrappedValue: ActivityPhase {
+    didSet {
+      guard oldValue != wrappedValue else { return }
+      // Keep the live row separate. These are observed phases, not claims of tool success.
+      if let current {
+        if past.last?.phase == current.phase { past.removeLast() }
+        past.append(current)
+        if past.count > 50 { past.removeFirst() }
+      }
+      current = step(wrappedValue)
+    }
+  }
+  private func step(_ phase: ActivityPhase) -> Step? {
+    phase.activityLabel.map { Step(phase: phase, label: $0, second: Int(elapsed)) }
+  }
+  init(wrappedValue: ActivityPhase) {
+    self.wrappedValue = wrappedValue
+    current = step(wrappedValue)
+  }
+  func reset() {
+    current = nil
+    past.removeAll()
+    preview = ""
+    wrappedValue = .waiting
+  }
 }
 
 struct Pending {
   var choice: ChoiceWait?
   let question: Question
   var token = UUID()
-  let start = ContinuousClock.now
-  var elapsed: TimeInterval {
-    let duration = start.duration(to: .now).components
-    return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-  }
   @LivePhase var phase: ActivityPhase = .sending
+  var elapsed: TimeInterval { _phase.elapsed }
+  var pastActivities: [LivePhase.Step] { _phase.past }
+  var preview: String {
+    get { _phase.preview }
+    nonmutating set { _phase.preview = newValue }
+  }
+  func resetActivity() { _phase.reset() }
   var paused: String?
   var resumeFailure: CLIJob.ResumeFailure?
   var setting: String?
@@ -722,6 +763,7 @@ struct MentionQuery: Equatable {
   }
   func pause(_ target: Participant, _ message: String) {
     pending[target]?.choice = nil
+    pending[target]?.resetActivity()
     pending[target]?.paused = message
     groups.save(self)
   }

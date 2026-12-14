@@ -418,9 +418,33 @@ do {
   room.input = "输入中"
   slot.phase = .writing
   check(!refreshed.value && room.pending[.gpt]?.phase == .writing, "输入和运行阶段不触发历史重排")
+  for phase in [ActivityPhase.thinking, .waiting, .writing, .asking, .waiting, .reading] { slot.phase = phase }
+  check(slot.pastActivities.isEmpty, "常规状态不进入列表，当前活动只展示一次")
+  for phase in [ActivityPhase.waiting, .reading, .waiting, .searching, .compacting, .waiting] {
+    slot.phase = phase
+  }
+  check(slot.pastActivities.map(\.phase) == [.reading, .searching, .compacting], "等待时保留动态并合并连续同类活动")
+  for i in 0..<100 { slot.phase = i.isMultiple(of: 2) ? .running : .editing }
+  slot.phase = .waiting
+  check(!refreshed.value && slot.pastActivities.count == 50 && slot.pastActivities.last?.phase == .editing,
+    "长时间活动只保留最近 50 条且不触发历史重排")
+  slot.preview = "临时片段"
+  check(!refreshed.value && room.pending[.gpt]?.preview == "临时片段", "流式正文不重排历史")
+  room.pause(.gpt, "已暂停")
+  check(slot.preview.isEmpty, "出错暂停不保留临时正文")
+  check(slot.pastActivities.isEmpty, "暂停清空动态")
   room.pending[.gpt] = nil
   check(refreshed.value, "回答完成会刷新历史")
 }
+check(replyFooterOffset(rowHeight: 1600, columnHeight: 1600) == 0, "等高回答不移动底栏")
+check(replyFooterOffset(rowHeight: 1600, columnHeight: 1520) == 80, "小幅高差只对齐底部操作")
+check(replyFooterOffset(rowHeight: 1600, columnHeight: 1488) == 112, "对齐间距上限")
+check(replyFooterOffset(rowHeight: 1600, columnHeight: 1487) == 0, "超出间距上限时底栏紧跟回答")
+check(replyFooterOffset(rowHeight: 1600, columnHeight: 240) == 0, "短回答的底栏留在正文下方")
+check(!ReplyStart.canJump(height: 800, visibleTop: -10), "回答在下方时不显示回到开头")
+check(!ReplyStart.canJump(height: 800, visibleTop: 20), "标题仍可见时隐藏上箭头")
+check(ReplyStart.canJump(height: 800, visibleTop: 320), "阅读中段时可跳回回答开头")
+check(!ReplyStart.canJump(height: 800, visibleTop: 780), "只剩底栏时不跳到上一条回答")
 let notebook = NSSize(width: 1470, height: 923)
 check(ReadingWindow.discussion.initialSize(notebook) == notebook, "笔记本完整可用区域")
 check(ReadingWindow.picker.initialSize(notebook).height > 800, "摘录窗口高度")
@@ -796,4 +820,13 @@ do {
   }
   check(session["scope"] as? String == "session" &&
     (session["permissions"] as? NSDictionary)?.isEqual(to: rights) == true, "同意时仅回传对应权限")
+}
+
+
+do {
+  let old = [DiscussionLine("GPT", "原始回复")]
+  check(FollowUp.delta("原始", after: old, streaming: true).isEmpty
+    && FollowUp.delta("原始回复\n[RELAY_NO_", after: old, streaming: true).isEmpty,
+    "跟进预览隐藏之前的正文和未完成的控制标记")
+  check(FollowUp.delta("原始回复\n新结果", after: old, streaming: true) == "新结果", "只预览新增部分")
 }

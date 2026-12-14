@@ -1,6 +1,6 @@
 import CoreGraphics
 
-// Shared by the app icon, the menu bar template and the animated composer control.
+// Shared by receipt indicators and the animated composer control.
 enum RelayMark {
   private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
   private static func color(_ hex: Int, _ alpha: CGFloat = 1) -> CGColor {
@@ -58,8 +58,13 @@ enum RelayMark {
     ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: 18, options: [])
   }
 
+  enum Side { case left, right }
+
   // Coordinates are centered, with positive y pointing down.
-  static func draw(in ctx: CGContext, progress t: CGFloat, tint: CGColor? = nil, compact: Bool = false) {
+  static func draw(in ctx: CGContext, progress: CGFloat, tint: CGColor? = nil, compact: Bool = false,
+    single: Side? = nil
+  ) {
+    let t = single == nil ? progress : 0
     ctx.saveGState()
     defer { ctx.restoreGState() }
     let amount = smooth(t)
@@ -69,11 +74,16 @@ enum RelayMark {
     let gaze = -2.5 + 3.1 * smooth((t + 0.05) / 0.65)
     let eyeWidth: CGFloat = compact ? 5.7 : 4.65
     let eyeHeight: CGFloat = 12 - 9 * smooth(1 - abs(t - 0.43) / 0.17)
-    for left in [true, false] {
+    for side in [Side.left, .right] where single == nil || side == single {
+      let left = side == .left
       ctx.saveGState()
       if !left { ctx.scaleBy(x: -1, y: 1) }
-      ctx.translateBy(x: -distance, y: 0)
-      ctx.scaleBy(x: width, y: 1)
+      if single != nil {
+        ctx.translateBy(x: 19.4, y: 0)
+      } else {
+        ctx.translateBy(x: -distance, y: 0)
+        ctx.scaleBy(x: width, y: 1)
+      }
       if let tint {
         ctx.setFillColor(tint)
         ctx.addPath(body)

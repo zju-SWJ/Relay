@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Relay.app"
 res="$app/Contents/Resources"
 mkdir -p "$res" "$app/Contents/MacOS"
-swiftc Sources/RelayMark.swift Resources/Icon.swift -o "$work/Icon"
+swiftc -parse-as-library Resources/Icon.swift -o "$work/Icon"
 "$work/Icon" "$work"
 iconutil -c icns "$work/Relay.iconset" -o "$res/Relay.icns"
 cp Resources/Info.plist "$app/Contents/"

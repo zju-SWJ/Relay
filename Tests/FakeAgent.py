@@ -13,9 +13,9 @@ def emit(**message):
     print(json.dumps(message), flush=True)
 
 
-def wait_for_release():
+def wait_for_release(name="release"):
     for _ in range(500):
-        if pathlib.Path("release").exists():
+        if pathlib.Path(name).exists():
             return
         time.sleep(0.02)
     raise TimeoutError("test did not release reply")
@@ -81,6 +81,26 @@ for line in sys.stdin:
             "sessionUpdate": "usage_update", "used": 13484, "size": 1048576}})
         emit(method="session/update", params={"sessionId": "unrelated", "update": {
             "sessionUpdate": "usage_update", "used": 12, "size": 13}})
+        if "STREAM_CHECK" in params["prompt"][0]["text"]:
+            def chunk(session, kind, text):
+                emit(method="session/update", params=dict(sessionId=session, update=dict(
+                    sessionUpdate=kind, content=dict(type="text", text=text))))
+            chunk("other", "agent_message_chunk", "WRONG")
+            chunk(sid, "agent_thought_chunk", "HIDDEN")
+            chunk(sid, "agent_message_chunk", "Gemini 第一段")
+            wait_for_release("stream-next")
+            chunk(sid, "agent_message_chunk", "\n\n第二段")
+            wait_for_release()
+            emit(id=request["id"], result={"stopReason": "end_turn"})
+            continue
+        if "DOUBLE" in params["prompt"][0]["text"]:
+            for session, event in [
+                ("unrelated", dict(sessionUpdate="tool_call", kind="execute")),
+                (sid, dict(sessionUpdate="tool_call", kind="read", title="PRIVATE_TOOL_DETAIL")),
+                (sid, dict(sessionUpdate="tool_call_update", status="in_progress")),
+                (sid, dict(sessionUpdate="tool_call_update", status="completed")),
+            ]:
+                emit(method="session/update", params=dict(sessionId=session, update=event))
         if "RETURN_FILES" in params["prompt"][0]["text"]:
             wait_for_release()
             def chunk(session, kind, **part):
@@ -123,6 +143,30 @@ for line in sys.stdin:
     emit(id=request["id"], result=result)
     if method == "turn/start":
         ids = dict(threadId=sid, turnId=turn)
+        if "STREAM_CHECK" in params["input"][0]["text"]:
+            def message(item, phase, method, text=""):
+                emit(method="item/" + method, params=dict(ids, item=dict(
+                    id=item, type="agentMessage", phase=phase, text=text)))
+            def delta(item, text, **extra):
+                emit(method="item/agentMessage/delta", params=dict(ids, itemId=item, delta=text, **extra))
+            message("note", "commentary", "started")
+            delta("note", "HIDDEN")
+            message("note", "commentary", "completed", "HIDDEN")
+            message("body", "final_answer", "started")
+            delta("body", "GPT 第一段")
+            delta("body", "WRONG", turnId="old")
+            delta("body", "WRONG", threadId="other")
+            delta("note", "WRONG")
+            wait_for_release("stream-next")
+            for part in ["\n", "\n", "第", "二", "段"]:
+                delta("body", part)
+            wait_for_release()
+            message("body", "final_answer", "completed", "GPT 定稿")
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
+        if "DOUBLE" in params["input"][0]["text"]:
+            for action in ["started", "completed"]:
+                emit(method="item/" + action, params=dict(ids, item={"type": "webSearch"}))
         if "CODEX_CANCEL" in params["input"][0]["text"]:
             emit(id=6, method="item/commandExecution/requestApproval",
                  params=dict(ids, itemId="test", command="printf test", availableDecisions=["accept", "cancel"]))

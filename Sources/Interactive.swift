@@ -128,7 +128,32 @@ final class CLIJob {
   }
   private var session = ""
   private var turn = ""
+  // The preview never supplies the final result. Batch deltas before updating the UI.
   private var text = ""
+  private var messageID: String?
+  private var draft = ""
+  private var scheduled = false
+  var onPreview: ((String) -> Void)?
+
+  private func preview(_ value: String, replace: Bool = false) {
+    guard onPreview != nil else { return }
+    let schedule = lock.withLock {
+      if replace { draft = value } else { draft += value }
+      guard !scheduled else { return false }
+      scheduled = true
+      return true
+    }
+    guard schedule else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+      guard let self else { return }
+      let snapshot = lock.withLock {
+        self.scheduled = false
+        return self.draft
+      }
+      onPreview?(snapshot)
+    }
+  }
+
   private var questions = [JSON]()
   private var permissionIssue: String?
   private var approvals = CodexApprovals()
@@ -273,7 +298,10 @@ final class CLIJob {
         acknowledge()
       }
       if kind == "agent_message_chunk", let content = update["content"] as? JSON {
-        if let value = content["text"] as? String { text += value }
+        if let value = content["text"] as? String, !value.isEmpty {
+          text += value
+          preview(value)
+        }
         outputs.gemini(content)
       }
       if update["name"] as? String == "ask_question", update["status"] as? String == "pending",
@@ -287,13 +315,30 @@ final class CLIJob {
       p["turnId"] as? String == turn else { return }
     approvals.observe(method, p)
     activity.codex(method, p)
-    if method == "item/completed", let item = p["item"] as? JSON { outputs.codex(item) }
-    if method == "item/completed",
-      let item = p["item"] as? JSON, item["type"] as? String == "agentMessage",
-      item["phase"] as? String != "commentary",
-      let value = item["text"] as? String, !value.isEmpty
-    {
-      text = value
+    if method == "item/agentMessage/delta" {
+      if let messageID, p["itemId"] as? String == messageID, let delta = p["delta"] as? String {
+        preview(delta)
+      }
+      return
+    }
+    guard let item = p["item"] as? JSON else { return }
+    if method == "item/completed" { outputs.codex(item) }
+    guard item["type"] as? String == "agentMessage" else { return }
+    let id = item["id"] as? String
+    let commentary = item["phase"] as? String == "commentary"
+    if method == "item/started", !commentary {
+      messageID = id
+      preview(item["text"] as? String ?? "", replace: true)
+    } else if method == "item/completed" {
+      if messageID == id {
+        messageID = nil
+        if commentary { preview("", replace: true) }
+      }
+      // The completed item can revise the streamed text. Never append it a second time.
+      if !commentary, let value = item["text"] as? String, !value.isEmpty {
+        text = value
+        preview(value, replace: true)
+      }
     }
   }
   static let tool: JSON = [
@@ -409,6 +454,7 @@ final class CLIJob {
       }
       acknowledge()
       if questions.isEmpty { return }
+      preview("", replace: true)
       var replies = [String]()
       for (index, raw) in questions.enumerated() {
         let answer = try askText(raw)

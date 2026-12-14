@@ -732,9 +732,13 @@ func start() {
   _ = NotificationCenter.default.addObserver(
     forName: NSApplication.willTerminateNotification, object: nil, queue: .main
   ) { _ in groups.shutdown() }
+  // A pinned Dock tile may still show the icon from an older installation.
+  if let url = Bundle.main.url(forResource: "Relay", withExtension: "icns"),
+    let icon = NSImage(contentsOf: url) {
+    app.applicationIconImage = icon
+  }
   if let image = Bundle.main.image(forResource: "RelayTemplate") {
     image.isTemplate = true
-    image.size = NSSize(width: 18, height: 18)
     badge.button?.image = image
     badge.button?.imagePosition = .imageLeading
     badge.button?.setAccessibilityLabel("Relay")

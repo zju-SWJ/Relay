@@ -312,6 +312,13 @@ extension Room {
     job.activity.onChange = { [weak self] phase in
       self?.report(phase, for: target, token: slot.token)
     }
+    let prior = q.followUpTo.map { anchor in
+      discussion.lines.filter { $0.id == anchor || $0.followUpTo == anchor }
+    }
+    job.onPreview = { [weak self] text in
+      guard let active = self?.pending[target], active.token == slot.token, active.paused == nil else { return }
+      active.preview = prior.map { FollowUp.delta(text, after: $0, streaming: true) } ?? text
+    }
     let previous = sessions[target]
     jobs[target] = job
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in

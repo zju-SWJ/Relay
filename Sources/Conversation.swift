@@ -2,18 +2,30 @@ import AppKit
 import UniformTypeIdentifiers
 import SwiftUI
 
-private let singleColumnWidth: CGFloat = 892
+private let questionMaxWidth: CGFloat = 892
 
 private extension View {
-  func conversationWidth(sideBySide: Bool) -> some View {
-    frame(maxWidth: sideBySide ? 1740 : singleColumnWidth).padding(.horizontal, 40)
+  func conversationWidth() -> some View {
+    frame(maxWidth: .infinity).padding(.horizontal, 40)
+  }
+}
+
+// Match controls outside the scrollable content to the transcript's usable width.
+private struct TranscriptScrollerInset: ViewModifier {
+  @State private var style = NSScroller.preferredScrollerStyle
+
+  func body(content: Content) -> some View {
+    let inset = style == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: style) : 0
+    content.padding(.trailing, inset)
+      .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+        style = NSScroller.preferredScrollerStyle
+      }
   }
 }
 
 struct Face: View {
   let model: Participant
   var size: CGFloat = 21
-  var monochrome = false
   private static let icons: [Participant: NSImage] = {
     var icons = [Participant: NSImage]()
     for model in Participant.allCases {
@@ -30,7 +42,7 @@ struct Face: View {
   var body: some View {
     Group {
       if let icon = Self.icons[model] {
-        Image(nsImage: icon).resizable().renderingMode(monochrome || model == .gpt ? .template : .original)
+        Image(nsImage: icon).resizable().renderingMode(model == .gpt ? .template : .original)
           .interpolation(.high)
       } else {
         Image(systemName: model == .gpt ? "circle.hexagongrid.fill" : "sparkle").resizable()
@@ -61,13 +73,17 @@ private struct ReceiptButton: View {
     Button {
       showing.toggle()
     } label: {
-      HStack(spacing: 5) {
-        Image(systemName: "arrow.right")
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(Color.secondary.opacity(0.8))
-        Face(model: receipt.target, size: 16, monochrome: !receipt.confirmed)
-          .foregroundStyle(receipt.confirmed ? Color.primary : Color.secondary.opacity(0.55))
-      }.fixedSize().frame(height: 26).padding(.horizontal, 3)
+      Canvas { context, size in
+        let gray = Color.secondary.opacity(0.65).resolve(in: context.environment).cgColor
+        context.withCGContext { cg in
+          cg.translateBy(x: size.width / 2, y: size.height / 2)
+          let scale = size.height / 48
+          cg.scaleBy(x: scale, y: scale)
+          RelayMark.draw(in: cg, progress: 0, tint: receipt.confirmed ? nil : gray,
+            compact: true, single: receipt.target == .gpt ? .left : .right)
+        }
+      }.frame(width: 16, height: 17)
+        .frame(width: 38, height: 26, alignment: .trailing).padding(.trailing, 3)
         .contentShape(Rectangle())
     }.buttonStyle(.plain)
       .accessibilityLabel(title)
@@ -154,6 +170,71 @@ struct ReplyHeader: View {
   }
 }
 
+// Observe only the pending answer. Full Markdown and formula layout runs once on completion.
+struct StreamingBody: View {
+  let slot: Pending
+  @State private var width: CGFloat = 0
+  var body: some View {
+    let text = slot.preview
+    if !text.isEmpty {
+      StreamingText(text: text, width: width)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+  }
+}
+
+// Reuse TextKit's layout for preceding paragraphs while the answer grows.
+private struct StreamingText: NSViewRepresentable {
+  let text: String
+  let width: CGFloat
+  final class Coordinator {
+    var previous = ""
+    let attributes: [NSAttributedString.Key: Any] = {
+      let style = NSMutableParagraphStyle()
+      style.lineSpacing = 4
+      return [.font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.labelColor,
+              .paragraphStyle: style]
+    }()
+  }
+  func makeCoordinator() -> Coordinator { Coordinator() }
+  func makeNSView(context: Context) -> NSTextView {
+    let view = NSTextView(usingTextLayoutManager: false)
+    view.isEditable = false
+    view.isSelectable = true
+    view.drawsBackground = false
+    view.isVerticallyResizable = false
+    view.isHorizontallyResizable = false
+    view.textContainerInset = .zero
+    view.textContainer?.lineFragmentPadding = 0
+    view.textContainer?.widthTracksTextView = false
+    view.textContainer?.heightTracksTextView = false
+    return view
+  }
+  func updateNSView(_ view: NSTextView, context: Context) {
+    let state = context.coordinator
+    guard let storage = view.textStorage, state.previous != text else { return }
+    let append = text.utf8.starts(with: state.previous.utf8)
+    let suffix = append ? String(decoding: text.utf8.dropFirst(state.previous.utf8.count), as: UTF8.self) : text
+    let part = NSAttributedString(string: suffix, attributes: state.attributes)
+    if append { storage.append(part) } else { storage.setAttributedString(part) }
+    state.previous = text
+    view.invalidateIntrinsicContentSize()
+  }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: NSTextView, context: Context) -> CGSize? {
+    guard let container = view.textContainer, let layout = view.layoutManager else { return nil }
+    // SwiftUI probes several widths (including zero) for every HStack layout.
+    // Typeset only for the measured column, never the probes.
+    let offered = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? max(width, 1)
+    guard width > 0 else { return CGSize(width: offered, height: 22) }
+    if container.containerSize.width != width {
+      container.containerSize = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+    }
+    layout.ensureLayout(for: container)
+    return CGSize(width: offered, height: ceil(layout.usedRect(for: container).height))
+  }
+}
+
 struct RoomLine: View {
   let files: [URL]
   let speaker: String
@@ -167,7 +248,7 @@ struct RoomLine: View {
       VStack(alignment: .leading, spacing: 10) {
         ReplyHeader(model: model, setting: setting, regarding: regarding)
         if !text.isEmpty {
-          ResponseBody(text: text).equatable().frame(maxWidth: singleColumnWidth, alignment: .leading)
+          ResponseBody(text: text).equatable()
         }
         if !files.isEmpty { AttachmentStrip(files: files, reply: true) }
       }.frame(maxWidth: .infinity, alignment: .leading)
@@ -391,6 +472,60 @@ private struct BottomAnchor: NSViewRepresentable {
   func updateNSView(_ view: Anchor, context: Context) { view.enabled = enabled }
 }
 
+// Keep controls close to the answer when the other column is much longer.
+func replyFooterOffset(rowHeight: CGFloat, columnHeight: CGFloat) -> CGFloat {
+  let gap = max(0, rowHeight - columnHeight)
+  return gap <= 112 ? gap : 0
+}
+
+private struct ComparisonColumn<Content: View, Footer: View>: View {
+  let rowID: ResponseGroup.ID
+  @ViewBuilder let content: Content
+  @ViewBuilder let footer: Footer
+  @State private var footerOffset: CGFloat = 0
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      content
+      footer.offset(y: footerOffset)
+    }
+    .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+    .onGeometryChange(for: CGFloat.self) { proxy in
+      guard let row = proxy.bounds(of: .named(rowID)) else { return 0 }
+      return replyFooterOffset(rowHeight: row.height, columnHeight: proxy.size.height)
+    } action: { footerOffset = $0 }
+  }
+}
+
+// Only the answer crossing the top edge can offer a jump. Its content-space
+// origin stays fixed while scrolling, including when two answers are stacked.
+private enum TranscriptSpace { case content }
+
+struct ReplyStart: PreferenceKey {
+  static var defaultValue: CGFloat? { nil }
+  static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+    if let next = nextValue() { value = next }
+  }
+
+  static func canJump(height: CGFloat, visibleTop: CGFloat) -> Bool {
+    visibleTop > 24 && height - visibleTop > 48
+  }
+}
+
+private struct TrackReplyStart: ViewModifier {
+  @State private var start: CGFloat?
+
+  func body(content: Content) -> some View {
+    content.onGeometryChange(for: CGFloat?.self) { proxy in
+      guard let viewport = proxy.bounds(of: .scrollView),
+        ReplyStart.canJump(height: proxy.size.height, visibleTop: viewport.minY)
+      else { return nil }
+      return proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded()
+    } action: { start = $0 }
+    .preference(key: ReplyStart.self, value: start)
+  }
+}
+
 private struct TranscriptRows: View {
   let room: Room
   let sideBySide: Bool
@@ -419,7 +554,7 @@ private struct TranscriptRows: View {
     VStack(alignment: .trailing, spacing: 4) {
       if line.speaker == "我", let files = line.files, !files.isEmpty {
         AttachmentStrip(files: files, independent: line.text.isEmpty && line.sharingAtSend == false)
-          .frame(maxWidth: singleColumnWidth).frame(maxWidth: .infinity, alignment: .trailing)
+          .frame(maxWidth: questionMaxWidth).frame(maxWidth: .infinity, alignment: .trailing)
       }
       if !line.text.isEmpty || line.speaker != "我" {
         RoomLine(
@@ -427,7 +562,7 @@ private struct TranscriptRows: View {
           speaker: line.speaker, text: line.text, regarding: line.regarding, setting: line.setting,
           independent: line.sharingAtSend == false
         ).frame(
-          maxWidth: line.speaker == "我" ? singleColumnWidth : .infinity, alignment: .trailing
+          maxWidth: line.speaker == "我" ? questionMaxWidth : .infinity, alignment: .trailing
         ).frame(maxWidth: .infinity, alignment: .trailing)
       }
       if !inColumn && line.speaker != "我" {
@@ -442,7 +577,7 @@ private struct TranscriptRows: View {
       }
     }
   }
-  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup, split: Bool) -> some View {
+  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
@@ -453,39 +588,45 @@ private struct TranscriptRows: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           if !update.text.isEmpty {
-            ResponseBody(text: update.text).equatable().frame(maxWidth: singleColumnWidth, alignment: .leading)
+            ResponseBody(text: update.text).equatable()
           }
           if let files = update.files { AttachmentStrip(files: files, reply: true) }
         }
       }
       if let slot = group.waiting[model] { LiveActivity(room: room, model: model, slot: slot) }
-      if !split { footer(group.answer(model), latest: updates.last) }
     }
   }
   @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
     let models = group.models
     if case .message = group.id, let line = group.first {
-      row(line)
+      if line.speaker == "我" {
+        row(line)
+      } else {
+        row(line).modifier(TrackReplyStart())
+      }
     } else if sideBySide && models.count == 2 {
-      VStack(spacing: 10) {
-        HStack(alignment: .top, spacing: 64) {
-          ForEach(models, id: \.self) { model in
-            column(model, group: group, split: true).frame(minWidth: 0, maxWidth: .infinity)
-          }
-        }
-        if group.first != nil {
-          HStack(spacing: 64) {
-            ForEach(models, id: \.self) { model in
-              footer(group.answer(model), latest: group.additions[model]?.last).frame(minWidth: 0, maxWidth: .infinity)
+      HStack(alignment: .top, spacing: 64) {
+        ForEach(models, id: \.self) { model in
+          ComparisonColumn(rowID: group.id) {
+            column(model, group: group)
+          } footer: {
+            if group.answer(model) != nil {
+              footer(group.answer(model), latest: group.additions[model]?.last)
             }
           }
         }
-      }.overlay { ReplyDivider(separate: group.separate, vertical: true) }
+      }
+      .coordinateSpace(name: group.id)
+      .overlay { ReplyDivider(separate: group.separate, vertical: true) }
+      .modifier(TrackReplyStart())
     } else {
       VStack(alignment: .leading, spacing: 20) {
         ForEach(models, id: \.self) { model in
           if model != models.first { ReplyDivider(separate: group.separate, vertical: false) }
-          column(model, group: group, split: false)
+          VStack(alignment: .leading, spacing: 10) {
+            column(model, group: group)
+            footer(group.answer(model), latest: group.additions[model]?.last)
+          }.modifier(TrackReplyStart())
         }
       }
     }
@@ -495,6 +636,13 @@ private struct TranscriptRows: View {
     following = false
     historyStart = ResponseGroup.pageStart(rows, before: start)
     position.scrollTo(id: rows[start].id, anchor: .top)
+  }
+  private func jumpButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: icon).frame(width: 30, height: 30)
+        .background(.regularMaterial, in: Circle())
+        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+    }.buttonStyle(.plain).help(title).accessibilityLabel(title)
   }
   private var transcript: some View {
     let start = min(historyStart ?? ResponseGroup.pageStart(rows, before: rows.count), rows.count)
@@ -508,9 +656,10 @@ private struct TranscriptRows: View {
           replies(group).id(group.id)
         }
       }.scrollTargetLayout().font(.system(size: 15))
-        .conversationWidth(sideBySide: sideBySide)
+        .conversationWidth()
         .padding(.top, 24).padding(.bottom, 35)
         .frame(maxWidth: .infinity)
+        .coordinateSpace(name: TranscriptSpace.content)
         .background { BottomAnchor(enabled: following && !scrolling).allowsHitTesting(false) }
     }.defaultScrollAnchor(.bottom, for: .initialOffset)
       .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
@@ -533,17 +682,21 @@ private struct TranscriptRows: View {
       } action: { _, atEnd in
         if scrolling || atEnd { following = atEnd }
       }
-      .overlay(alignment: .bottom) {
-        if !following {
-          Button {
-            following = true
-            position.scrollTo(edge: .bottom)
-          } label: {
-            Image(systemName: "arrow.down").frame(width: 30, height: 30)
-              .background(.regularMaterial, in: Circle()).shadow(
-                color: .black.opacity(0.12), radius: 4, y: 1)
-          }.buttonStyle(.plain).padding(.bottom, 8).help("回到最新消息")
-        }
+      .overlayPreferenceValue(ReplyStart.self, alignment: .bottom) { start in
+        VStack(spacing: 6) {
+          if let start {
+            jumpButton("arrow.up", "回到本条回答开头") {
+              following = false
+              position.scrollTo(y: max(0, start - 12))
+            }
+          }
+          if !following {
+            jumpButton("arrow.down", "回到最新消息") {
+              following = true
+              position.scrollTo(edge: .bottom)
+            }
+          }
+        }.padding(.bottom, 8).modifier(TranscriptScrollerInset())
       }
       .onChange(of: room.discussion.lines.last?.id) { _, new in
         guard new != nil, let line = room.discussion.lines.last else { return }
@@ -590,7 +743,6 @@ struct RoomView: View {
   let resizing: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var dropping = false
-  @State private var scrollerStyle = NSScroller.preferredScrollerStyle
   @FocusState var editing: Bool
   private var paper: Color { Color(nsColor: .textBackgroundColor) }
   private var empty: some View {
@@ -773,12 +925,8 @@ struct RoomView: View {
           .allowsHitTesting(false)
       }
     }
-    .conversationWidth(sideBySide: sideBySide)
-    // A persistent scroll bar takes space inside the transcript, outside the composer.
-    .padding(.trailing, scrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0)
-    .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
-      scrollerStyle = NSScroller.preferredScrollerStyle
-    }
+    .conversationWidth()
+    .modifier(TranscriptScrollerInset())
     .padding(.bottom, 22).padding(.top, 6)
   }
   var body: some View {
