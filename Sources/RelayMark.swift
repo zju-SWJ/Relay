@@ -71,16 +71,17 @@ enum RelayMark {
     let distance = (compact ? 8 : 6.5) * (1 - amount) - 0.08 * amount
     let width = 1 - (compact ? 0.17 : 0.122) * (1 - amount)
     let body = silhouette(smooth((t - 0.42) / 0.58))
-    let gaze = -2.5 + 3.1 * smooth((t + 0.05) / 0.65)
+    let gaze: CGFloat = single == nil ? -2.5 + 3.1 * smooth((t + 0.05) / 0.65) : -4.5
     let eyeWidth: CGFloat = compact ? 5.7 : 4.65
     let eyeHeight: CGFloat = 12 - 9 * smooth(1 - abs(t - 0.43) / 0.17)
     for side in [Side.left, .right] where single == nil || side == single {
       let left = side == .left
       ctx.saveGState()
-      if !left { ctx.scaleBy(x: -1, y: 1) }
       if single != nil {
+        // Both receipts sit to the right of the answer and look back at it.
         ctx.translateBy(x: 19.4, y: 0)
       } else {
+        if !left { ctx.scaleBy(x: -1, y: 1) }
         ctx.translateBy(x: -distance, y: 0)
         ctx.scaleBy(x: width, y: 1)
       }
