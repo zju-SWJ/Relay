@@ -49,6 +49,7 @@ struct ToolPermission {
 }
 
 struct ChoicePrompt: Identifiable {
+  let receivedAt = Date()
   let id = UUID()
   let question: String
   let options: [String]
@@ -398,7 +399,7 @@ final class CLIJob {
     }
     if fork { p["deferGoalContinuation"] = true }
     try openSession(p, previous: previous, fork: fork, canFork: true)
-    var args: JSON = ["threadId": session, "input": try q.inputParts(gemini: false)]
+    var args: JSON = ["threadId": session, "model": config.gpt.id, "input": try q.inputParts(gemini: false)]
     if !config.gpt.effort.isEmpty { args["effort"] = config.gpt.effort }
     let response = try request("turn/start", args)
     guard let id = (response["turn"] as? JSON)?["id"] as? String else { throw Fail("GPT 未开始回复。") }
@@ -503,6 +504,9 @@ final class CLIJob {
     }
     if acp {
       try gemini(config, q, previous, fork: fork)
+      if let sample = activity.context {
+        activity.context?.compactionLimit = GeminiContext.limit(session: session, sample: sample, latest: true)
+      }
     } else {
       try gpt(config, q, previous, fork: fork)
     }

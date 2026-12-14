@@ -1,5 +1,14 @@
 import SQLite3
 
+// Keep the exact ordering and quoting assertions independent of the wall clock.
+extension String {
+  var withoutRelayTimes: String {
+    replacingOccurrences(
+      of: #"(?m)^(【第 \d+ 轮 · [^】\n]+) · \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)】$"#,
+      with: "$1】", options: .regularExpression)
+  }
+}
+
 var count = 0
 func check(_ condition: Bool, _ message: String) {
   precondition(condition, message)
@@ -165,7 +174,7 @@ let pairGroups = ResponseGroup.make(pairRoom.lines)
 check(pairGroups.count == 2 && pairGroups.last?.second?.text == "C后答", "同题并列")
 let solo = pairRoom.begin([.gpt], "你认可吗？")[0]
 check(
-  solo.prompt.contains("【第 1 轮 · Gemini】") && !solo.prompt.contains("观点") && solo.prompt.contains("G先答") && !solo.prompt.contains("C后答"),
+  solo.prompt.withoutRelayTimes.contains("【第 1 轮 · Gemini】") && !solo.prompt.contains("观点") && solo.prompt.contains("G先答") && !solo.prompt.contains("C后答"),
   "同题后续转述")
 pairRoom.accept(solo, reply: "另一个问题")
 check(ResponseGroup.make(pairRoom.lines).count == 4, "单问单独排列")
@@ -295,7 +304,7 @@ MainActor.assumeIsolated {
 }
 
 let plain = pairRoom.begin([.gpt], "请继续")[0]
-check(plain.body == "【第 3 轮 · 我】\n请继续" && plain.prompt == plain.marker + "\n" + plain.body, "单问也带全局轮次，原生端保留标记")
+check(plain.body.withoutRelayTimes == "【第 3 轮 · 我】\n请继续" && plain.prompt == plain.marker + "\n" + plain.body, "单问也带全局轮次，原生端保留标记")
 let firstForGemini = DiscussionLine("GPT", "已有背景")
 var separate = Discussion([firstForGemini])
 let g1 = separate.begin([.gpt], "第一次")[0]
@@ -357,6 +366,9 @@ try withPaste(temporaryItem(), on: isolated) {
   isolated.setString("新复制", forType: .string)
 }
 check(isolated.string(forType: .string) == "新复制", "保留新复制")
+let messageSource = "**保留原文**\n第二行"
+check(copyMessageText(messageSource, to: isolated) && isolated.string(forType: .string) == messageSource,
+      "复制消息保留原始格式和换行，不附加时间")
 isolated.releaseGlobally()
 for i in 0...1 {
   var test = Discussion([])
@@ -627,7 +639,59 @@ events.gemini(["sessionUpdate":"tool_call_update","status":"completed"])
 check(Array(observed.suffix(2)) == [.reading,.waiting], "工具开始与结束")
 check(ContextSample(used: nil, capacity: 100) == nil && ContextSample(used: 7, capacity: 0) == nil, "无效用量不显示")
 check(ContextSample(used: 0, capacity: 42)?.used == 0, "真实零值")
-check(RunReport.time(130,live:true) == "2 分 10 秒", "分钟计时")
+do {
+  let root = base.appendingPathComponent("context fixtures")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  let session = UUID().uuidString.lowercased()
+  let path = root.appendingPathComponent(session + ".db").path
+  func threshold(_ used: Int, latest: Bool = false) -> Int? {
+    GeminiContext.limit(session: session, sample: ContextSample(used: used, capacity: 1_048_576)!,
+                        latest: latest, root: root)
+  }
+  check(threshold(63) == nil && !FileManager.default.fileExists(atPath: path), "缺少会话不创建数据库")
+  var db: OpaquePointer?
+  check(sqlite3_open(path, &db) == SQLITE_OK, "上下文测试数据库")
+  defer { sqlite3_close(db) }
+  func execute(_ sql: String) { precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK) }
+  // Generation 0: input 10 + output 20 + cached 33, execution A. Generation 1:
+  // input 11 + output 20, execution B. Each executor carries its own threshold.
+  execute("""
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+    CREATE TABLE executor_metadata(idx INTEGER PRIMARY KEY,data BLOB);
+    INSERT INTO gen_metadata VALUES(0,x'2201410a082206100a18142821');
+    INSERT INTO gen_metadata VALUES(1,x'2201420a062204100b1814');
+    INSERT INTO executor_metadata VALUES(0,x'4a0141520812062880a01f3001');
+    INSERT INTO executor_metadata VALUES(1,x'4a014252081206288080103001');
+    """)
+  check(threshold(63) == 512_000 && threshold(31, latest: true) == 262_144, "按调用匹配各自阈值，支持未合并的 WAL")
+  check(threshold(63, latest: true) == nil && threshold(62) == nil, "新回答不能误用上一轮记录")
+  execute("UPDATE executor_metadata SET data=x'4a014252081206288080103000' WHERE idx=1")
+  check(threshold(31) == nil, "禁用自动压缩时不展示阈值")
+  execute("UPDATE gen_metadata SET data=x'2201420a082206100a18142821' WHERE idx=1")
+  check(threshold(63) == nil, "多轮用量相同且执行标识不同，保留窗口容量")
+  execute("UPDATE gen_metadata SET data=x'0affffffffffffffffffffff' WHERE idx=1")
+  check(threshold(63) == nil, "截断或溢出的二进制字段安全回退")
+  execute("DELETE FROM gen_metadata WHERE idx=1; DELETE FROM executor_metadata WHERE idx=1")
+  // SQLite may retain WAL files on close. Use a checkpointed copy to model
+  // a session with only the main database on disk.
+  check(sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK,
+        "合并测试数据库的 WAL")
+  sqlite3_close(db)
+  db = nil
+  let closed = UUID().uuidString.lowercased()
+  let copy = root.appendingPathComponent(closed + ".db")
+  try FileManager.default.copyItem(atPath: path, toPath: copy.path)
+  check(GeminiContext.limit(session: closed, sample: ContextSample(used: 63, capacity: 1_048_576)!,
+                            latest: false, root: root) == 512_000 &&
+        !FileManager.default.fileExists(atPath: copy.path + "-wal"),
+        "已关闭的会话仍能只读查询，且不创建 WAL")
+  var saved = ContextSample(used: 63, capacity: 1_048_576)!
+  saved.compactionLimit = 512_000
+  check(try JSONDecoder().decode(ContextSample.self, from: JSONEncoder().encode(saved)) == saved,
+        "压缩阈值和原始窗口容量分别保存")
+}
+check(RunReport.time(130) == "2 分 10 秒", "分钟计时")
 let activeNative: JSON = ["status":"inProgress", "items":[me, ["type":"fileChange"]]]
 var nativeStatus: ActivityPhase?
 _ = try codexReply([activeNative], question: second, activity: { nativeStatus = $0 })
@@ -641,19 +705,49 @@ do {
   var d = Discussion([])
   let lost = d.begin([.gpt], "未确认")[0]
   let second = d.begin([.gemini], "已收到")[0]
-  check(second.body.hasSuffix("【第 2 轮 · 我】\n已收到") && !second.body.contains("未确认"),
+  check(second.body.withoutRelayTimes.hasSuffix("【第 2 轮 · 我】\n已收到") && !second.body.contains("未确认"),
     "未确认的内容不共享，编号保留")
   d.accept(second, reply: "已完成")
   d.discard(lost)
   d = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
   let third = d.begin(Participant.allCases, "一起问", explicit: false)
-  check(third.allSatisfy { $0.body.hasSuffix("【第 3 轮 · 我】\n一起问") && $0.line.text == "一起问" },
+  check(third.allSatisfy { $0.body.withoutRelayTimes.hasSuffix("【第 3 轮 · 我】\n一起问") && $0.line.text == "一起问" },
     "重开后两端共用原顺序，编号不进入聊天正文")
-  check(third[0].body.contains("【第 2 轮 · Gemini】\n> 已完成")
+  check(third[0].body.withoutRelayTimes.contains("【第 2 轮 · Gemini】\n> 已完成")
     && !third[0].body.contains("第 1 轮"), "补历史不受删除影响")
   d.discard(third[0])
   let fourth = d.begin([.gemini], "再发")[0]
   check(fourth.line.turnNumber == 4, "未确认任务被移除后不复用旧编号")
+}
+
+// Separate the original turn, its reply, the alarm deadline and the actual check.
+do {
+  var d = Discussion([])
+  d.sharing = false
+  let first = d.begin(Participant.allCases, "独立判断", explicit: false)
+  let stamp = first[0].line.addedAt!
+  check(first.allSatisfy { $0.line.addedAt == stamp && $0.body == "【第 1 轮 · 我 · \(Question.timestamp(stamp))】\n独立判断"
+    && $0.prompt == $0.marker + "\n" + $0.body && $0.text == "独立判断" }, "同轮时间一致，正文和原生标记不变")
+  check(abs(try Date.ISO8601FormatStyle().parse(Question.timestamp(stamp)).timeIntervalSince(stamp)) < 1,
+    "时间戳精确到秒并带时区")
+  d.accept(first[0], reply: "已启动")
+  let start = Date(timeIntervalSince1970: 1_700_000_000)
+  let result = start.addingTimeInterval(180)
+  let now = start.addingTimeInterval(90_000)
+  d.lines[0].addedAt = start
+  d.lines[1].addedAt = result
+  let alarm = FollowUp(answer: d.lines[1].id, model: .gpt, session: "mock", due: start.addingTimeInterval(3600))
+  d = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
+  let follow = alarm.request(in: d, now: now)!
+  check(follow.body.contains("原提问时间：\(Question.timestamp(start))\n本次检查时间：\(Question.timestamp(now))")
+    && !follow.body.contains(Question.timestamp(alarm.due)), "跨天跟进使用实际检查时间，不用计划时间")
+  d.sharing = true
+  let next = d.begin([.gemini], "跟进")[0]
+  check(next.body.contains("【第 1 轮 · 我的原问题 · \(Question.timestamp(start))】\n> 独立判断")
+    && next.body.contains("【第 1 轮 · GPT · \(Question.timestamp(result))】\n> 已启动"), "补发时区分提问与收到答案的时间")
+  d.lines[0].addedAt = nil
+  let legacy = alarm.request(in: d, now: now)!
+  check(!legacy.body.contains("原提问时间") && legacy.body.contains(Question.timestamp(now)), "旧问题不推测时间")
 }
 
 // An old recipient did not see a turn label, so keep quoting that original question.
@@ -665,20 +759,21 @@ do {
   var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(d)) as! JSON
   json.removeValue(forKey: "lastIssuedTurn")
   var lines = json["lines"] as! [JSON]
+  for i in lines.indices { lines[i].removeValue(forKey: "addedAt") }
   lines[1].removeValue(forKey: "turnNumber")
   json["lines"] = lines
   let old = try JSONSerialization.data(withJSONObject: json)
   d = try JSONDecoder().decode(Discussion.self, from: old)
   d.sharing = false
   let second = d.begin(Participant.allCases, "新版共同问题", explicit: false)
-  check(second.allSatisfy { $0.body == "【第 2 轮 · 我】\n新版共同问题" }, "旧记录续号，导入内容不占轮次")
+  check(second.allSatisfy { $0.body.withoutRelayTimes == "【第 2 轮 · 我】\n新版共同问题" }, "旧记录续号，导入内容不占轮次")
   d.accept(second[0], reply: "新版甲答")
   d.accept(second[1], reply: "新版乙答")
   d.sharing = true
   let joined = d.begin([.gpt], "请比较")[0]
   check(joined.body.contains("【第 1 轮 · 我的原问题】\n> 旧版共同问题\n【第 1 轮 · Gemini】\n> 旧版乙答")
-    && joined.body.contains("【第 2 轮 · Gemini】\n> 新版乙答")
-    && !joined.body.contains("新版共同问题") && joined.body.hasSuffix("【第 3 轮 · 我】\n请比较"),
+    && joined.body.withoutRelayTimes.contains("【第 2 轮 · Gemini】\n> 新版乙答")
+    && !joined.body.contains("新版共同问题") && joined.body.withoutRelayTimes.hasSuffix("【第 3 轮 · 我】\n请比较"),
     "旧版已知问题补原题，新版已知问题仅引用轮次")
 }
 
@@ -697,8 +792,8 @@ do {
   d = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
   d.sharing = true
   let requests = d.begin(Participant.allCases, "现在比较", explicit: false)
-  let toGPT = requests[0].body
-  let toGemini = requests[1].body
+  let toGPT = requests[0].body.withoutRelayTimes
+  let toGemini = requests[1].body.withoutRelayTimes
   check(toGPT.contains("【第 1 轮 · Gemini】\n> 乙的判断")
     && toGPT.contains("【第 3 轮 · Gemini】\n> 乙的新判断")
     && !toGPT.contains("你同意吗？") && !toGPT.contains("第 2 轮") && !toGPT.contains("甲的理由"), "相同问题按 ID 区分，迟到的回答不重复引用")
@@ -709,7 +804,7 @@ do {
     "已知问题只用于定位，不重复算作新送达")
   d.accept(requests[1], reply: "比较完毕")
   let next = d.begin([.gemini], "再看")[0]
-  check(next.body == "【第 5 轮 · 我】\n再看", "补发完成后不再重复问答")
+  check(next.body.withoutRelayTimes == "【第 5 轮 · 我】\n再看", "补发完成后不再重复问答")
 }
 
 do {
@@ -721,7 +816,7 @@ do {
   d.accept(b, reply: "先返回")
   d.accept(a, reply: "后返回")
   d.sharing = true
-  let history = d.begin([.gemini], "继续")[0].body
+  let history = d.begin([.gemini], "继续")[0].body.withoutRelayTimes
   check(history.hasSuffix("【第 3 轮 · 我】\n继续"), "模型的选项不占新轮次")
   check(history.contains("第 1 轮 · 我的原问题】\n> @GPT 先问\n【第 1 轮 · GPT 追问】")
     && history.contains("【第 1 轮 · 我的选择】\n> 选项A\n【第 1 轮 · GPT】\n> 后返回")
@@ -737,7 +832,7 @@ do {
   d.accept(qs[0], reply: "图中是 A")
   d.sharing = true
   let request = d.begin([.gpt], "对照")[0]
-  check(request.body.contains("【第 1 轮 · Gemini】\n> 图中有字")
+  check(request.body.withoutRelayTimes.contains("【第 1 轮 · Gemini】\n> 图中有字")
     && !request.body.contains(image.lastPathComponent) && request.images.isEmpty, "原图已见，只引用轮次，不重新附加")
 }
 
@@ -749,15 +844,15 @@ do {
   check(try JSONDecoder().decode(Discussion.self, from: previous).sharing, "旧会话默认共享")
   d.sharing = false
   let both = d.begin(Participant.allCases, "只发这个问题", explicit: false)
-  check(both.allSatisfy { $0.body == "【第 1 轮 · 我】\n只发这个问题" && $0.shared == [$0.line.id] }, "关闭时首问无背景、导入内容或附件")
+  check(both.allSatisfy { $0.body.withoutRelayTimes == "【第 1 轮 · 我】\n只发这个问题" && $0.shared == [$0.line.id] }, "关闭时首问无背景、导入内容或附件")
   d.accept(both[0], reply: "GPT自己的判断")
   d.recordChoice(.gemini, prompt: card, answers: ["选项回答"], for: both[1].line.id)
   d.accept(both[1], reply: "Gemini自己的判断")
   let privateQ = d.begin([.gpt], "单独追问")[0]
-  check(privateQ.body == "【第 2 轮 · 我】\n单独追问", "关闭共享不转发选择题和另一端回答")
+  check(privateQ.body.withoutRelayTimes == "【第 2 轮 · 我】\n单独追问", "关闭共享不转发选择题和另一端回答")
   d.accept(privateQ, reply: "单独回复")
   let followUp = d.begin([.gemini], "继续")[0]
-  check(followUp.prompt == followUp.marker + "\n【第 3 轮 · 我】\n继续", "原生目标也只收到当前问题")
+  check(followUp.prompt.withoutRelayTimes == followUp.marker + "\n【第 3 轮 · 我】\n继续", "原生目标也只收到当前问题")
   d.sharing = true
   d.accept(followUp, reply: "晚到回复")
   check(!d.didReceive(source.id, .gemini), "开启不追认先前未传递的内容")
@@ -771,7 +866,7 @@ do {
   d.accept(catchup[0], reply: "第一位的总结")
   check(d.didReceive(source.id, .gemini) && d.lines[0].sentWith == catchup[1].line.id, "关掉也保留在途确认")
   let fresh = d.begin([.gpt], "分开")[0]
-  check(fresh.body == "【第 5 轮 · 我】\n分开", "再次关闭后暂停补齐")
+  check(fresh.body.withoutRelayTimes == "【第 5 轮 · 我】\n分开", "再次关闭后暂停补齐")
   d.accept(fresh, reply: "又一轮")
   d.sharing = true
   let resumed = d.begin([.gemini], "回到原题")[0]
@@ -795,8 +890,8 @@ do {
         "发送时记录开关，旧消息、回复不标记，切换和重开后保持")
   check(qs.allSatisfy { $0.line.text.isEmpty && $0.images == [image] && $0.body.contains("无需调用工具") },
         "独立纯图片双问带图，默认直接看图")
-  check(follow[0].body.contains("空白") && last[0].body == "【第 3 轮 · 我】\n单问", "切换共享不影响编号")
-  check(d.begin([.gemini], "检查像素", files: [image], inlineImages: true)[0].body == "【第 4 轮 · 我】\n检查像素",
+  check(follow[0].body.contains("空白") && last[0].body.withoutRelayTimes == "【第 3 轮 · 我】\n单问", "切换共享不影响编号")
+  check(d.begin([.gemini], "检查像素", files: [image], inlineImages: true)[0].body.withoutRelayTimes == "【第 4 轮 · 我】\n检查像素",
         "有文字时保留原问题")
 }
 

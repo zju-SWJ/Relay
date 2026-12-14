@@ -221,6 +221,12 @@ private struct ReplyTable: StructuredText.TableStyle {
   }
 }
 
+@discardableResult
+func copyMessageText(_ text: String, to board: NSPasteboard = .general) -> Bool {
+  board.clearContents()
+  return board.setString(text, forType: .string)
+}
+
 struct ResponseBody: View, Equatable {
   let text: String
   var body: some View {
@@ -247,8 +253,7 @@ struct ResponseBody: View, Equatable {
       .frame(maxWidth: .infinity, alignment: .leading)
       .contextMenu {
         Button("复制回答原文") {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
+          copyMessageText(text)
         }
       }
   }

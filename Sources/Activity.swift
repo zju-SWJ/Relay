@@ -64,6 +64,7 @@ enum ActivityPhase: String {
 struct ContextSample: Codable, Equatable {
   let used: Int
   let capacity: Int
+  var compactionLimit: Int?
   let input, cached, output, reasoning: Int?
   init?(used: Int?, capacity: Int?, last: JSON = [:]) {
     guard let used, let capacity, used >= 0, capacity > 0 else { return nil }
@@ -80,13 +81,9 @@ struct RunReport: Codable {
   let seconds: TimeInterval
   let context: ContextSample?
 
-  static func time(_ seconds: TimeInterval, live: Bool = false) -> String {
-    let s = max(0, seconds)
-    if s < 60 {
-      if live { return "\(Int(s)) 秒" }
-      return s < 0.1 ? "<0.1 秒" : String(format: "%.1f 秒", s)
-    }
-    let total = Int(s)
+  static func time(_ seconds: TimeInterval) -> String {
+    let total = Int(max(0, seconds))
+    if total < 60 { return "\(total) 秒" }
     if total >= 3600 { return "\(total / 3600) 小时 \(total / 60 % 60) 分" }
     return "\(total / 60) 分 \(total % 60) 秒"
   }
@@ -133,11 +130,48 @@ struct ActivityFeed {
   }
 }
 
-struct ReplyTime: View {
-  let report: RunReport
+private struct ContextUsage: View {
+  let sample: ContextSample
+  let geminiSession: String?
+  @State private var historicalLimit: Int?
+  @State private var checked = false
+
+  var body: some View {
+    let limit = sample.compactionLimit ?? historicalLimit
+    VStack(alignment: .leading, spacing: 9) {
+      if let limit {
+        HStack {
+          Text("上下文 · 自动压缩阈值")
+          Spacer()
+          Text((Double(sample.used) / Double(limit)).formatted(.percent.precision(.fractionLength(1))))
+        }.font(.callout).foregroundStyle(.secondary)
+        Text("\(sample.used.formatted()) / \(limit.formatted()) tokens")
+      } else if geminiSession != nil && !checked {
+        Text("上下文 · 正在读取压缩阈值").font(.callout).foregroundStyle(.secondary)
+        Text("\(sample.used.formatted()) tokens")
+      } else {
+        Text(geminiSession != nil ? "上下文窗口 · 压缩阈值未知" :
+          (sample.input == nil ? "上下文窗口 · 最近一次上报" : "上下文 · 按最近一次调用估算"))
+          .font(.callout).foregroundStyle(.secondary)
+        Text("\(sample.used.formatted()) / \(sample.capacity.formatted()) tokens")
+      }
+    }.task {
+      guard sample.compactionLimit == nil, let geminiSession else { return }
+      let value = await Task.detached(priority: .userInitiated) { [sample] in
+        GeminiContext.limit(session: geminiSession, sample: sample, latest: false)
+      }.value
+      guard !Task.isCancelled else { return }
+      historicalLimit = value
+      checked = true
+    }
+  }
+}
+
+struct ReplyDetails: View {
+  let context: ContextSample?
   let room: Room
   let line: DiscussionLine
-  let supplement: Bool
+  @Environment(\.messageHovered) private var hovered
   @State private var minutes = "60"
   private var scheduled: FollowUp? { room.followUps.first { $0.answer == line.id } }
   private var canSchedule: Bool {
@@ -159,68 +193,66 @@ struct ReplyTime: View {
     }
   }
   var body: some View {
-    let time = RunReport.time(report.seconds)
-    Button {
-      visible.toggle()
-    } label: {
-      HStack(spacing: 4) {
-        Image(systemName: "clock").font(.system(size: 11))
-        Text(time).monospacedDigit()
-        if let scheduled {
-          Image(systemName: "alarm").padding(.leading, 6)
-          Text(scheduled.due, style: .time)
-        }
-      }.font(.system(size: 12)).foregroundStyle(.secondary)
-        .frame(minHeight: 24).contentShape(Rectangle())
-    }.buttonStyle(.plain).fixedSize().help("查看耗时详情")
-      .popover(isPresented: $visible) {
-        VStack(alignment: .leading, spacing: 9) {
-          HStack {
-            Text(supplement ? "最近一次跟进耗时" : "总耗时")
-            Spacer()
-            Text(time)
-          }.fontWeight(.medium)
-          Text("从发送到收到回复，包含中途等待。").font(.callout).foregroundStyle(.secondary)
-          if let c = report.context {
-            Divider()
-            Text(c.input == nil ? "上下文 · 最近一次上报" : "上下文 · 按最近一次调用估算")
-              .font(.callout).foregroundStyle(.secondary)
-            Text("\(c.used.formatted()) / \(c.capacity.formatted()) tokens")
-            if c.input != nil {
-              Divider()
-              Text("最近一次调用的 token 用量").font(.callout).foregroundStyle(.secondary)
-              value("输入", c.input)
-              value("其中缓存命中", c.cached)
-              value("输出", c.output)
-              value("其中推理", c.reasoning)
-            }
+    if context != nil || scheduled != nil || canSchedule {
+      Button {
+        visible.toggle()
+      } label: {
+        HStack(spacing: 4) {
+          if let scheduled {
+            Image(systemName: "alarm")
+            Text(scheduled.due, style: .time)
+          } else {
+            Image(systemName: "ellipsis")
           }
-          if canSchedule {
-            Divider()
-            if let scheduled {
-              Text("将在 " + scheduled.due.formatted(date: .abbreviated, time: .shortened) + " 跟进")
-              Button("取消跟进") {
-                room.cancelFollowUp(line.id)
-                visible = false
+        }.font(.system(size: 12)).foregroundStyle(.secondary)
+          .frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+      }.buttonStyle(.plain).fixedSize()
+        .help(canSchedule ? "回答详情与定时跟进" : "查看上下文用量")
+        .accessibilityLabel("回答详情")
+        .opacity(hovered || visible || scheduled != nil ? 1 : 0)
+        .allowsHitTesting(hovered || visible || scheduled != nil)
+        .popover(isPresented: $visible) {
+          VStack(alignment: .leading, spacing: 9) {
+            if let c = context {
+              ContextUsage(sample: c,
+                geminiSession: line.speaker == Participant.gemini.rawValue ? room.sessions[.gemini] : nil)
+                .id(c.used)
+              if c.input != nil {
+                Divider()
+                Text("最近一次调用的 token 用量").font(.callout).foregroundStyle(.secondary)
+                value("输入", c.input)
+                value("其中缓存命中", c.cached)
+                value("输出", c.output)
+                value("其中推理", c.reasoning)
               }
-            } else {
-              Text("定时跟进").fontWeight(.medium)
-              Text("让 " + line.speaker + " 回原会话检查一次，结果补在这里。会使用模型额度。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-              HStack {
-                TextField("分钟", text: $minutes).frame(width: 62)
-                Text("分钟后")
-                Spacer()
-                Button("安排跟进") {
-                  guard let n = Int(minutes), (1...10080).contains(n) else { return }
-                  room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
+            }
+            if canSchedule || scheduled != nil {
+              if context != nil { Divider() }
+              if let scheduled {
+                Text("将在 " + scheduled.due.formatted(date: .abbreviated, time: .shortened) + " 跟进")
+                Button("取消跟进") {
+                  room.cancelFollowUp(line.id)
                   visible = false
-                }.disabled(!(1...10080).contains(Int(minutes) ?? 0))
+                }
+              } else {
+                Text("定时跟进").fontWeight(.medium)
+                Text("让 " + line.speaker + " 回原会话检查一次，结果补在这里。会使用模型额度。")
+                  .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                  TextField("分钟", text: $minutes).frame(width: 62)
+                  Text("分钟后")
+                  Spacer()
+                  Button("安排跟进") {
+                    guard let n = Int(minutes), (1...10080).contains(n) else { return }
+                    room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
+                    visible = false
+                  }.disabled(!(1...10080).contains(Int(minutes) ?? 0))
+                }
               }
             }
-          }
-        }.monospacedDigit().padding(16).frame(width: 273)
-      }
+          }.monospacedDigit().padding(16).frame(width: 273)
+        }
+    }
   }
 }
 
@@ -335,7 +367,7 @@ struct LiveActivity: View {
             .frame(width: 18).accessibilityHidden(true)
           Text(slot.phase.rawValue)
           TimelineView(.periodic(from: .now, by: 1)) { _ in
-            Text(RunReport.time(slot.elapsed, live: true)).monospacedDigit()
+            Text(RunReport.time(slot.elapsed)).monospacedDigit()
           }
           openGemini
           if canStop {

@@ -235,31 +235,103 @@ private struct StreamingText: NSViewRepresentable {
   }
 }
 
-struct RoomLine: View {
-  let files: [URL]
-  let speaker: String
-  let text: String
-  var regarding: String? = nil
-  var setting: String? = nil
-  var independent = false
+private let messageGap: CGFloat = 34
+
+extension EnvironmentValues {
+  @Entry var messageHovered = false
+}
+
+private struct MessageHover: ViewModifier {
+  @State private var hovered = false
+
+  func body(content: Content) -> some View {
+    content.environment(\.messageHovered, hovered)
+      .contentShape(Rectangle())
+      .onHover { hovered = $0 }
+  }
+}
+
+private struct MessageActions: View {
+  let line: DiscussionLine
+  @Environment(\.messageHovered) private var hovered
+  @State private var copied = false
+
+  @ViewBuilder private var timestamp: some View {
+    if let date = line.addedAt {
+      Text(date, format: .verbatim(
+        "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+        timeZone: .current, calendar: .current))
+        .monospacedDigit()
+        .help(date.formatted(date: .complete, time: .standard))
+    }
+  }
+
+  var body: some View {
+    HStack(spacing: 7) {
+      if line.speaker == "我" { timestamp }
+      if !line.text.isEmpty {
+        Button {
+          copied = copyMessageText(line.text)
+        } label: {
+          Image(systemName: copied ? "checkmark" : "square.on.square")
+            .frame(width: 24, height: 24).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("复制原文").accessibilityLabel("复制原文")
+          .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            copied = false
+          }
+      }
+      if line.speaker != "我" { timestamp }
+    }
+    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+    .opacity(hovered ? 1 : 0).allowsHitTesting(hovered).accessibilityHidden(!hovered)
+  }
+}
+
+private struct QuestionRow: View {
+  let line: DiscussionLine
+  let unconfirmed: Bool
   @Environment(\.colorScheme) private var scheme
   var body: some View {
-    if let model = Participant(rawValue: speaker) {
-      VStack(alignment: .leading, spacing: 10) {
-        ReplyHeader(model: model, setting: setting, regarding: regarding)
-        if !text.isEmpty {
-          ResponseBody(text: text).equatable()
-        }
-        if !files.isEmpty { AttachmentStrip(files: files, reply: true) }
-      }.frame(maxWidth: .infinity, alignment: .leading)
-    } else {
-      Text(verbatim: text).textSelection(.enabled).lineSpacing(4)
+    VStack(alignment: .trailing, spacing: 4) {
+      if let files = line.files, !files.isEmpty {
+        AttachmentStrip(files: files, independent: line.text.isEmpty && line.sharingAtSend == false)
+      }
+      if !line.text.isEmpty {
+        Text(verbatim: line.text).textSelection(.enabled).lineSpacing(4)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 15).padding(.vertical, 11)
           .background(Color.blue.opacity(scheme == .dark ? 0.23 : 0.10), in: RoundedRectangle(cornerRadius: 18))
-          .questionBorder(independent, radius: 18)
-          .padding(.leading, 44).frame(maxWidth: .infinity, alignment: .trailing)
+          .questionBorder(line.sharingAtSend == false, radius: 18)
+          .padding(.leading, 44)
+      }
+      if unconfirmed {
+        Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
+      }
     }
+    // Put the actions inside the existing gap so moving onto Copy keeps the row hovered.
+    .frame(minWidth: 84, alignment: .trailing)
+    .padding(.bottom, messageGap)
+    .overlay(alignment: .bottomTrailing) {
+      MessageActions(line: line).frame(height: messageGap)
+    }
+    .modifier(MessageHover())
+    .frame(maxWidth: questionMaxWidth, alignment: .trailing)
+    .frame(maxWidth: .infinity, alignment: .trailing)
+  }
+}
+
+private struct AnswerRow: View {
+  let line: DiscussionLine
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if let model = Participant(rawValue: line.speaker) {
+        ReplyHeader(model: model, setting: line.setting, regarding: line.regarding)
+      }
+      if !line.text.isEmpty { ResponseBody(text: line.text).equatable() }
+      if let files = line.files, !files.isEmpty { AttachmentStrip(files: files, reply: true) }
+    }.frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -494,6 +566,10 @@ private struct ComparisonColumn<Content: View, Footer: View>: View {
       guard let row = proxy.bounds(of: .named(rowID)) else { return 0 }
       return replyFooterOffset(rowHeight: row.height, columnHeight: proxy.size.height)
     } action: { footerOffset = $0 }
+    // Include the shifted footer in the hover area without feeding its offset back into row height.
+    .padding(.bottom, footerOffset)
+    .modifier(MessageHover())
+    .padding(.bottom, -footerOffset)
   }
 }
 
@@ -536,12 +612,13 @@ private struct TranscriptRows: View {
   @State private var historyStart: Int?
 
   @ViewBuilder private func footer(_ line: DiscussionLine?, latest: DiscussionLine? = nil) -> some View {
-    if let line, line.report != nil || room.receipt(for: line) != nil {
+    if let line {
       HStack {
+        MessageActions(line: latest ?? line)
         if let report = latest?.report ?? line.report {
-          ReplyTime(report: report, room: room, line: line, supplement: latest != nil)
+          ReplyDetails(context: report.context, room: room, line: line)
         }
-        Spacer(minLength: 24)
+        Spacer(minLength: 8)
         if let receipt = room.receipt(for: latest ?? line) {
           ReceiptButton(receipt: receipt, supplement: latest != nil, room: room)
         }
@@ -550,41 +627,15 @@ private struct TranscriptRows: View {
       Color.clear.frame(height: 0)
     }
   }
-  private func row(_ line: DiscussionLine, inColumn: Bool = false) -> some View {
-    VStack(alignment: .trailing, spacing: 4) {
-      if line.speaker == "我", let files = line.files, !files.isEmpty {
-        AttachmentStrip(files: files, independent: line.text.isEmpty && line.sharingAtSend == false)
-          .frame(maxWidth: questionMaxWidth).frame(maxWidth: .infinity, alignment: .trailing)
-      }
-      if !line.text.isEmpty || line.speaker != "我" {
-        RoomLine(
-          files: line.files ?? [],
-          speaker: line.speaker, text: line.text, regarding: line.regarding, setting: line.setting,
-          independent: line.sharingAtSend == false
-        ).frame(
-          maxWidth: line.speaker == "我" ? questionMaxWidth : .infinity, alignment: .trailing
-        ).frame(maxWidth: .infinity, alignment: .trailing)
-      }
-      if !inColumn && line.speaker != "我" {
-        footer(line).padding(.top, 6)
-      }
-      if room.discussion.unconfirmed.contains(line.id) && !room.sending
-        && !room.pending.values.contains(where: {
-          $0.question.line.id == line.id && $0.paused == nil
-        })
-      {
-        Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
-      }
-    }
-  }
   @ViewBuilder private func column(_ model: Participant, group: ResponseGroup) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
-        row(answer, inColumn: true)
+        AnswerRow(line: answer)
         ForEach(updates) { update in
           if let date = update.addedAt {
-            Text("补充 · " + date.formatted(date: .abbreviated, time: .shortened))
+            let setting = update.setting.flatMap { $0 == answer.setting ? nil : " · " + $0 } ?? ""
+            Text("补充 · " + date.formatted(date: .abbreviated, time: .shortened) + setting)
               .font(.caption).foregroundStyle(.secondary)
           }
           if !update.text.isEmpty {
@@ -599,11 +650,10 @@ private struct TranscriptRows: View {
   @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
     let models = group.models
     if case .message = group.id, let line = group.first {
-      if line.speaker == "我" {
-        row(line)
-      } else {
-        row(line).modifier(TrackReplyStart())
-      }
+      VStack(alignment: .leading, spacing: 10) {
+        AnswerRow(line: line)
+        footer(line)
+      }.modifier(MessageHover()).modifier(TrackReplyStart())
     } else if sideBySide && models.count == 2 {
       HStack(alignment: .top, spacing: 64) {
         ForEach(models, id: \.self) { model in
@@ -626,7 +676,7 @@ private struct TranscriptRows: View {
           VStack(alignment: .leading, spacing: 10) {
             column(model, group: group)
             footer(group.answer(model), latest: group.additions[model]?.last)
-          }.modifier(TrackReplyStart())
+          }.modifier(MessageHover()).modifier(TrackReplyStart())
         }
       }
     }
@@ -647,17 +697,24 @@ private struct TranscriptRows: View {
   private var transcript: some View {
     let start = min(historyStart ?? ResponseGroup.pageStart(rows, before: rows.count), rows.count)
     return ScrollView {
-      VStack(spacing: 34) {
+      VStack(spacing: 0) {
         if start > 0 {
           Button("显示更早的消息") { earlier(start) }
             .buttonStyle(.plain).foregroundStyle(.secondary)
+            .padding(.bottom, messageGap)
         }
         ForEach(rows.dropFirst(start)) { group in
-          replies(group).id(group.id)
+          if case .message = group.id, let line = group.first, line.speaker == "我" {
+            let unconfirmed = room.discussion.unconfirmed.contains(line.id) && !room.sending
+              && !room.pending.values.contains { $0.question.line.id == line.id && $0.paused == nil }
+            QuestionRow(line: line, unconfirmed: unconfirmed).id(group.id)
+          } else {
+            replies(group).padding(.bottom, messageGap).id(group.id)
+          }
         }
       }.scrollTargetLayout().font(.system(size: 15))
         .conversationWidth()
-        .padding(.top, 24).padding(.bottom, 35)
+        .padding(.top, 24).padding(.bottom, 1)
         .frame(maxWidth: .infinity)
         .coordinateSpace(name: TranscriptSpace.content)
         .background { BottomAnchor(enabled: following && !scrolling).allowsHitTesting(false) }

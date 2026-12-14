@@ -170,6 +170,43 @@ do {
   check(r.pending.isEmpty && r.discussion.lines.count == beforeStop, "中途停止不会把半段正文当作回答")
 }
 
+do {
+  let r = Room(independent: IndependentConfig(
+    directory: mockPath, gpt: fakeOption, gemini: fakeOption, additional: [mockPath.deletingLastPathComponent()]))
+  groups.select(r)
+  r.input = "MODEL_SWITCH"
+  r.send()
+  check(waitUntil { r.sessions.count == 2 }, "切模型前的两端已送达")
+  let ids = r.sessions
+  r.input = "保留草稿"
+  r.updateModels(gpt: cliGPT[0], gemini: nil)
+  check(r.independent?.gemini == fakeOption && r.pending.values.allSatisfy { $0.setting == fakeOption.detail },
+        "调整一侧不改变另一侧或运行中的模型")
+  r.updateModels(gpt: nil, gemini: cliGemini[0])
+  check(r.input == "保留草稿" && r.sessions == ids && r.independent?.additional == [mockPath.deletingLastPathComponent()],
+        "保留原会话、文件夹和草稿")
+  try Data().write(to: releaseFile)
+  check(waitUntil { r.pending.isEmpty } && r.discussion.lines.suffix(2).allSatisfy { $0.setting == fakeOption.detail },
+        "切换前发送的回答仍显示原模型")
+  groups.io.sync {}
+  let saved = try groups.storage.read(r.id).restored()
+  check(saved.independent?.gpt == cliGPT[0] && saved.independent?.gemini == cliGemini[0] && saved.sessions == ids,
+        "切换后的两端配置随群聊保存")
+  for i in 0...1 {
+    if i == 1 { saved.updateModels(gpt: cliGPT[i], gemini: cliGemini[i]) }
+    saved.input = "继续"
+    saved.send()
+    check(waitUntil { saved.pending.isEmpty } && saved.sessions == ids, "切换型号或强度后原会话继续")
+    let gpt = try String(contentsOf: mockPath.appendingPathComponent("GPT.config"), encoding: .utf8)
+    let gem = try String(contentsOf: mockPath.appendingPathComponent("Gemini.config"), encoding: .utf8)
+    check(gpt == cliGPT[i].key && gem == cliGemini[i].id, "GPT 逐轮传强度，Gemini 切换对应的模型 ID")
+    let replies = saved.discussion.lines.suffix(2)
+    check(replies.contains { $0.setting == cliGPT[i].detail } && replies.contains { $0.setting == cliGemini[i].detail },
+          "回答显示对应轮的配置")
+  }
+  try FileManager.default.removeItem(at: releaseFile)
+}
+
 let double = Room(independent: mockConfig)
 groups.select(double)
 menuBuildCount = 0
@@ -300,7 +337,8 @@ for participant in Participant.allCases {
   check(waitUntil { r.pending.isEmpty && r.sessions[participant] != nil }, "首次接收")
   let targetFile = base.appendingPathComponent(participant.rawValue)
   let initial = try String(contentsOf: targetFile, encoding: .utf8)
-  check(initial.contains("群聊") && initial.hasSuffix("【第 1 轮 · 我】\n第一问") && !initial.contains("【讨论 "), "CLI 首问带背景，不带定位码")
+  let sent = r.discussion.lines[0].addedAt!
+  check(initial.contains("群聊") && initial.hasSuffix("【第 1 轮 · 我 · \(Question.timestamp(sent))】\n第一问") && !initial.contains("【讨论 "), "CLI 首问带背景，不带定位码")
   groups.select(rightRoom)
   check(waitUntil { groups.rooms[r.id] == nil }, "切走释放已完成对话")
   groups.open(r.id)
@@ -309,7 +347,8 @@ for participant in Participant.allCases {
   resumed.input = "@" + participant.rawValue + " 继续"
   resumed.send()
   check(waitUntil { resumed.pending.isEmpty && resumed.discussion.lines.count == 4 }, "恢复原会话继续提问")
-  check(try String(contentsOf: targetFile, encoding: .utf8) == "【第 2 轮 · 我】\n继续", "CLI 恢复后轮次连续，无历史就只加编号")
+  let continued = resumed.discussion.lines[2].addedAt!
+  check(try String(contentsOf: targetFile, encoding: .utf8) == "【第 2 轮 · 我 · \(Question.timestamp(continued))】\n继续", "CLI 恢复后轮次连续，带本轮时间且不重复历史")
 }
 for model in Participant.allCases {
   for fork in [false, true] {
@@ -332,9 +371,12 @@ for model in Participant.allCases {
     if !fork { try FileManager.default.removeItem(at: lock) }
     r.input = "保留输入"
     r.toggleSharing()
+    r.updateModels(gpt: cliGPT[1], gemini: cliGemini[1])
     r.retry(model, fork: fork)
     r.retry(model, fork: !fork)
     check(waitUntil { r.pending.isEmpty }, "仅恢复失败的一方")
+    check(r.discussion.lines.last?.setting == r.independent?.option(model).detail,
+          "重试与分支均显示重新发送时的模型")
     check(r.sessions[model] != nil && (r.sessions[model] != original) == fork, "仅分支切换会话")
     check(try String(contentsOf: targetFile, encoding: .utf8) == q.body, "保留原轮次与发送时的共享设置")
     check(try Data(contentsOf: peerFile).isEmpty && r.sessions[model.peer] == peer, "不重发给另一方")
@@ -365,7 +407,7 @@ do {
   r.send()
   check(waitUntil { r.sessions[.gemini] != nil }, "关闭时可单独问对方")
   let endpoint = base.appendingPathComponent("Gemini")
-  check(try String(contentsOf: endpoint, encoding: .utf8) == "【第 2 轮 · 我】\nSEPARATE", "模拟 Gemini 未收到 GPT 在途问题")
+  check(try String(contentsOf: endpoint, encoding: .utf8).withoutRelayTimes == "【第 2 轮 · 我】\nSEPARATE", "模拟 Gemini 未收到 GPT 在途问题")
   r.toggleSharing()
   try Data().write(to: releaseFile)
   check(waitUntil { r.pending.isEmpty } && !r.discussion.didReceive(source.id, .gemini), "途中开启不改请求")
@@ -379,14 +421,18 @@ do {
   check(waitUntil { recovered.pending.isEmpty }, "多轮各自回答")
   for model in Participant.allCases {
     let text = try String(contentsOf: base.appendingPathComponent(model.rawValue), encoding: .utf8)
-    check(text == "【第 3 轮 · 我】\nBOTH_SEPARATE", "两端连续多轮只读到同一问题")
+    let both = recovered.discussion.lines.first { $0.turnNumber == 3 }!
+    check(text == "【第 3 轮 · 我 · \(Question.timestamp(both.addedAt!))】\nBOTH_SEPARATE", "两端连续多轮只读到同一问题")
   }
   check(recovered.receipt(for: prior)?.confirmed == false, "未传递的回复不亮")
   recovered.toggleSharing()
   recovered.input = "@Gemini CATCH_UP"
   recovered.send()
   check(waitUntil { recovered.pending.isEmpty }, "重新开启后完成追问")
-  let carried = try String(contentsOf: endpoint, encoding: .utf8)
+  let received = try String(contentsOf: endpoint, encoding: .utf8)
+  check(received.contains("【第 1 轮 · 我的原问题 · \(Question.timestamp(source.addedAt!))】")
+    && received.contains("【第 1 轮 · GPT · \(Question.timestamp(prior.addedAt!))】"), "重开后补发保留原始问答时间")
+  let carried = received.withoutRelayTimes
   check(carried.contains("【第 1 轮 · 我的原问题】\n> @GPT PRIVATE_GPT\n【第 1 轮 · GPT】\n> REPLY")
     && carried.contains("【第 3 轮 · GPT】\n> REPLY")
     && !carried.contains("BOTH_SEPARATE") && !carried.contains("轮 · Gemini】") && !carried.contains("第 2 轮") && carried.hasSuffix("【第 4 轮 · 我】\nCATCH_UP"),
@@ -394,7 +440,7 @@ do {
   recovered.input = "@GPT REVIEW"
   recovered.send()
   check(waitUntil { recovered.pending.isEmpty }, "另一端接回讨论")
-  let reverse = try String(contentsOf: base.appendingPathComponent("GPT"), encoding: .utf8)
+  let reverse = try String(contentsOf: base.appendingPathComponent("GPT"), encoding: .utf8).withoutRelayTimes
   check(reverse.contains("【第 2 轮 · 我的原问题】\n> @Gemini SEPARATE\n【第 2 轮 · Gemini】\n> REPLY")
     && reverse.contains("【第 3 轮 · Gemini】\n> REPLY")
     && reverse.contains("【第 4 轮 · 我的原问题】\n> @Gemini CATCH_UP\n【第 4 轮 · Gemini】\n> REPLY")
@@ -456,7 +502,7 @@ do {
   paired.accept(question,reply:"回复")
   paired.sharing = false
   let isolated = paired.begin([.gemini],"第二问")[0]
-  check(isolated.body == "【第 2 轮 · 我】\n第二问" && isolated.images.isEmpty, "关闭共享隔离旧附件")
+  check(isolated.body.withoutRelayTimes == "【第 2 轮 · 我】\n第二问" && isolated.images.isEmpty, "关闭共享隔离旧附件")
   paired.accept(isolated, reply:"回答")
   paired.sharing = true
   check(paired.begin([.gemini],"继续")[0].body.contains(doc.path),"重新开启补充文件引用")
@@ -644,11 +690,12 @@ do {
   check(inFlight.followUps == nil && inFlight.interrupted == [.gpt], "发送前移除闹钟，异常中断不重试")
   let inflightRows = ResponseGroup.make(live.discussion.lines, pending: live.pending)
   check(inflightRows[1].waiting[.gpt] != nil && inflightRows[1].answer(.gpt)?.id == g.id, "保留原回答并显示进度")
+  live.updateModels(gpt: cliGPT[1], gemini: cliGemini[1])
   live.scheduleFollowUp(m, at: Date().addingTimeInterval(0.05))
   check(waitUntil { live.pending[.gemini]?.phase == .writing }, "两边定时跟进互不阻塞")
   for model in Participant.allCases {
     let body = try String(contentsOf: base.appendingPathComponent(model.rawValue), encoding: .utf8)
-    check(body.hasPrefix("【第 1 轮 · 定时跟进】") && !body.contains("LATER") && !body.contains("REPLY"),
+    check(body.hasPrefix("【第 1 轮 · 定时跟进】\n原提问时间：\(Question.timestamp(question.addedAt!))\n本次检查时间：") && !body.contains("LATER") && !body.contains("REPLY"),
       "跟进只回原会话，不拼接后续的聊天记录")
   }
   try Data().write(to: releaseFile)
@@ -663,6 +710,8 @@ do {
   let rows = ResponseGroup.make(current.discussion.lines)
   check(rows.count == 4 && rows[1].id == .replies(question.id) && rows[1].models.count == 2, "补充不新增问题或覆盖另一列")
   let plus = rows[1].additions[.gpt]![0]
+  check(plus.setting == fakeOption.detail && rows[1].additions[.gemini]?.first?.setting == cliGemini[1].detail,
+        "运行中的跟进保留原设置，后启动的跟进使用新设置")
   check(plus.text == "NEW_GPT" && rows[1].additions[.gemini]?.first?.text == "NEW_GEMINI", "每侧只追加新内容")
   check(current.receipt(for: plus)?.confirmed == false, "旧回复已送达不代表补充也送达")
   var trial = current.discussion
@@ -672,8 +721,8 @@ do {
   trial.accept(privateQ, reply: "ok")
   trial.sharing = true
   let shared = trial.begin([.gemini], "REVIEW")[0]
-  check(shared.body.contains("【第 1 轮 · GPT 补充】\n> NEW_GPT") && !shared.body.contains("NEW_GEMINI")
-    && !shared.shared.contains(g.id) && shared.body.hasSuffix("【第 4 轮 · 我】\nREVIEW"), "按原轮次只转新增，跟进不消耗轮次")
+  check(shared.body.contains("【第 1 轮 · GPT 补充 · \(Question.timestamp(plus.addedAt!))】\n> NEW_GPT") && !shared.body.contains("NEW_GEMINI")
+    && !shared.shared.contains(g.id) && shared.body.withoutRelayTimes.hasSuffix("【第 4 轮 · 我】\nREVIEW"), "按原轮次只转新增，跟进不消耗轮次")
   trial.accept(shared, reply: "ok")
   check(trial.didReceive(plus.id, .gemini) && !trial.begin([.gemini], "OTHER")[0].body.contains("NEW_GPT"), "补充只传一次")
   let sample = FollowUp(answer: g.id, model: .gpt, session: sessions[.gpt]!, due: Date())

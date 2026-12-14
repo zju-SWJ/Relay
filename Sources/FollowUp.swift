@@ -21,14 +21,16 @@ struct FollowUp: Codable {
     return text == unchanged || (streaming && unchanged.hasPrefix(text)) ? "" : text
   }
 
-  func request(in discussion: Discussion) -> Question? {
+  func request(in discussion: Discussion, now: Date = Date()) -> Question? {
     guard let original = discussion.lines.first(where: { $0.id == answer }),
       original.speaker == model.rawValue, original.followUpTo == nil,
       let id = original.questionID,
       let line = discussion.lines.first(where: { $0.id == id && $0.speaker == "我" }),
       let turn = line.turnNumber else { return nil }
+    let originalTime = line.addedAt.map { "原提问时间：\(Question.timestamp($0))\n" } ?? ""
     let body = """
       【第 \(turn) 轮 · 定时跟进】
+      \(originalTime)本次检查时间：\(Question.timestamp(now))
       只检查这一轮已启动任务的结果。不要重新执行任务、修改文件或另设定时。
       只补充此前未报告的新进展。没有变化时仅回复 \(Self.unchanged)。无法定位或检查时请直说。
       """

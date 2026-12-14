@@ -109,10 +109,45 @@ private struct ModelPopup: NSViewRepresentable {
     field.isEnabled = titles.count > 1
   }
 }
-struct ModelRow: View {
+private struct ModelRow: View {
   let target: Participant
-  let options: [ModelOption]
+  let current: ModelOption?
   @Binding var choice: ModelOption?
+  @State private var options = [ModelOption]()
+  @State private var problem = ""
+  @State private var loading = false
+
+  private func load() {
+    guard !loading, options.isEmpty else { return }
+    loading = true
+    problem = ""
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result { () throws -> [ModelOption] in
+        let list = try target == .gpt ? CodexReader().models() : geminiOptions()
+        guard !list.isEmpty else { throw Fail("没有可用模型，请检查登录。") }
+        return list
+      }
+      RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+        loading = false
+        switch result {
+        case .success(let list):
+          options = list
+          if let current {
+            // Never replace a saved option silently if the catalogue changed.
+            choice = list.first { $0.key == current.key }
+          } else {
+            let key = target == .gpt ? "freshGPT" : "freshGemini"
+            let preferred = UserDefaults.standard.string(forKey: key)
+            choice = list.first { $0.key == preferred } ?? list.first {
+              $0.name == list.first?.name && $0.effort == "high"
+            } ?? list.first
+          }
+        case .failure(let error):
+          problem = (error as? Fail)?.description ?? error.localizedDescription
+        }
+      }
+    }
+  }
   var names: [String] {
     var seen = Set<String>()
     return options.map(\.name).filter { seen.insert($0).inserted }
@@ -122,24 +157,82 @@ struct ModelRow: View {
       Face(model: target, size: 23)
       Text(target.rawValue).font(.system(size: 15, weight: .medium)).frame(
         width: 75, alignment: .leading)
-      if let choice {
-        ModelPopup(titles: names, selection: choice.name) { name in
+      if !problem.isEmpty {
+        Text(current.map { $0.detail + "（保留）" } ?? problem)
+          .foregroundStyle(.secondary).lineLimit(1).help(problem)
+        Spacer()
+        Button("重新读取", action: load)
+      } else if !options.isEmpty {
+        let unavailable = "保留原设置 · " + (current?.detail ?? "")
+        ModelPopup(titles: choice == nil ? [unavailable] + names : names,
+                   selection: choice?.name ?? unavailable) { name in
           let subset = options.filter { $0.name == name }
-          self.choice = subset.first { $0.effort == choice.effort } ?? subset.first
+          let effort = choice?.effort ?? current?.effort
+          self.choice = subset.first { $0.effort == effort } ?? subset.first
         }.frame(maxWidth: .infinity)
-        let levels = options.filter { $0.name == choice.name }
-        ModelPopup(
-          titles: levels.map { $0.level.isEmpty ? "默认" : $0.level },
-          selection: choice.level.isEmpty ? "默认" : choice.level
-        ) { level in
-          self.choice = levels.first { $0.level == level }
-        }.frame(width: 132)
+        if let choice {
+          let levels = options.filter { $0.name == choice.name }
+          ModelPopup(
+            titles: levels.map { $0.level.isEmpty ? "默认" : $0.level },
+            selection: choice.level.isEmpty ? "默认" : choice.level
+          ) { level in
+            self.choice = levels.first { ($0.level.isEmpty ? "默认" : $0.level) == level }
+          }.frame(width: 132)
+        } else {
+          Text("原选项不可用").foregroundStyle(.secondary).frame(width: 132)
+        }
       } else {
         ProgressView().controlSize(.small)
         Text("正在读取可用模型…").foregroundStyle(.secondary)
         Spacer()
       }
-    }.controlSize(.large).frame(height: 38)
+    }.controlSize(.large).frame(height: 38).onAppear(perform: load)
+  }
+}
+
+private struct ModelFields: View {
+  var current: IndependentConfig?
+  @Binding var gpt: ModelOption?
+  @Binding var gemini: ModelOption?
+  var body: some View {
+    VStack(spacing: 12) {
+      HStack(spacing: 14) {
+        Text("参与者").frame(width: 112, alignment: .leading)
+        Text("模型").frame(maxWidth: .infinity, alignment: .leading)
+        Text("思考强度").frame(width: 132, alignment: .leading)
+      }.font(.callout).foregroundStyle(.secondary)
+      ModelRow(target: .gpt, current: current?.gpt, choice: $gpt)
+      ModelRow(target: .gemini, current: current?.gemini, choice: $gemini)
+    }
+  }
+}
+
+struct ModelSettings: View {
+  let room: Room
+  @Environment(\.dismiss) private var dismiss
+  @State private var gpt: ModelOption?
+  @State private var gemini: ModelOption?
+
+  var body: some View {
+    if let current = room.independent {
+      VStack(alignment: .leading, spacing: 18) {
+        Text("模型与思考强度").font(.system(size: 20, weight: .semibold))
+        ModelFields(current: current, gpt: $gpt, gemini: $gemini)
+        Divider()
+        HStack {
+          Text("仅对当前群聊生效，正在进行的回答不受影响。")
+            .font(.callout).foregroundStyle(.secondary)
+          Spacer()
+          Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+          Button("保存") {
+            room.updateModels(gpt: gpt, gemini: gemini)
+            dismiss()
+          }.keyboardShortcut(.defaultAction)
+            .disabled((gpt ?? current.gpt).key == current.gpt.key
+              && (gemini ?? current.gemini).key == current.gemini.key)
+        }.controlSize(.large)
+      }.padding(24).frame(width: 600).fixedSize(horizontal: false, vertical: true)
+    }
   }
 }
 
@@ -152,12 +245,8 @@ func projectFolders(_ urls: [URL]) -> [URL] {
 struct IndependentSetup: View {
   let finish: (IndependentConfig?) -> Void
   @State var folders = [URL]()
-  @State var gpts = [ModelOption]()
-  @State var gems = [ModelOption]()
   @State var gpt: ModelOption?
   @State var gemini: ModelOption?
-  @State private var problem = ""
-  @State private var loading = false
   func chooseFolder(adding: Bool) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
@@ -207,59 +296,12 @@ struct IndependentSetup: View {
           Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
     }
   }
-  func load() {
-    guard !loading else { return }
-    loading = true
-    problem = ""
-    DispatchQueue.global(qos: .userInitiated).async {
-      let result = Result { () throws -> ([ModelOption], [ModelOption]) in
-        let a = try CodexReader().models()
-        guard !a.isEmpty else { throw Fail("没有可用的 GPT 模型，请检查 Codex 登录。") }
-        let b = try geminiOptions()
-        guard !b.isEmpty else { throw Fail("没有可用的 Gemini 模型，请检查 Antigravity CLI 登录。") }
-        return (a, b)
-      }
-      RunLoop.main.perform(inModes: [.common, .modalPanel]) {
-        loading = false
-        switch result {
-        case .success(let (a, b)):
-          gpts = a
-          gems = b
-          func preferred(_ options: [ModelOption], _ key: String) -> ModelOption? {
-            options.first { $0.key == UserDefaults.standard.string(forKey: key) } ?? options.first {
-              $0.name == options.first?.name && $0.effort == "high"
-            } ?? options.first
-          }
-          gpt = preferred(a, "freshGPT")
-          gemini = preferred(b, "freshGemini")
-        case .failure(let error):
-          problem = (error as? Fail)?.description ?? error.localizedDescription
-        }
-      }
-    }
-  }
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       Text("新建群聊").font(.system(size: 23, weight: .semibold))
       Text("GPT 和 Gemini 都可以按各自权限读写这些文件夹。").font(.system(size: 14)).foregroundStyle(.secondary)
       projects
-      HStack(spacing: 14) {
-        Text("参与者").frame(width: 112, alignment: .leading)
-        Text("模型").frame(maxWidth: .infinity, alignment: .leading)
-        Text("思考强度").frame(width: 132, alignment: .leading)
-      }.font(.callout).foregroundStyle(.secondary)
-      if problem.isEmpty {
-        VStack(spacing: 12) {
-          ModelRow(target: .gpt, options: gpts, choice: $gpt)
-          ModelRow(target: .gemini, options: gems, choice: $gemini)
-        }
-      } else {
-        HStack {
-          Text(problem).foregroundStyle(.secondary)
-          Spacer()
-          Button("重新读取", action: load)
-        }.frame(minHeight: 88)
-      }
+      ModelFields(gpt: $gpt, gemini: $gemini)
       Divider()
       HStack {
         Text("聊天记录保存在本机。").font(.callout).foregroundStyle(.secondary)
@@ -287,7 +329,6 @@ struct IndependentSetup: View {
         }.keyboardShortcut(.defaultAction).disabled(folders.isEmpty || gpt == nil || gemini == nil)
       }.controlSize(.large)
     }.padding(26).frame(width: 620).fixedSize(horizontal: false, vertical: true)
-      .onAppear { if gpts.isEmpty { load() } }
   }
 }
 func chooseIndependent() -> IndependentConfig? {
@@ -372,7 +413,7 @@ extension Room {
       do { try Draft.validateFiles(question.line.files ?? []) }
       catch { pause(model, (error as? Fail)?.description ?? "附件不可用。"); return }
     }
-    pending[model] = Pending(question: question, setting: slot.setting)
+    pending[model] = Pending(question: question, setting: config.option(model).detail)
     startJob(question, config, fork: fork)
   }
 

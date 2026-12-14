@@ -16,7 +16,14 @@ struct DiscussionLine: Identifiable, Codable {
   var singleQuestionID: UUID?
   var choiceFor: UUID?
   var followUpTo: UUID?
+  // Original send/receipt time. Imported excerpts and older records may lack it.
   var addedAt: Date?
+
+  func promptHeading(_ label: String) -> String {
+    guard let addedAt else { return "【\(label)】" }
+    return "【\(label) · \(Question.timestamp(addedAt))】"
+  }
+
   var questionID: UUID? { parallelID ?? singleQuestionID }
   let doubleQuestion: Bool
   let setting: String?
@@ -42,6 +49,10 @@ struct DiscussionLine: Identifiable, Codable {
 }
 
 struct Question {
+  static func timestamp(_ date: Date) -> String {
+    date.formatted(Date.ISO8601FormatStyle(timeZoneSeparator: .colon, timeZone: .current))
+  }
+
   let target: Participant
   let marker: String
   let text: String
@@ -110,8 +121,8 @@ struct Discussion: Codable {
       }
     }
 
-    func quote(_ role: String, _ text: String) -> String {
-      "【\(role)】\n> " + text.replacingOccurrences(of: "\n", with: "\n> ")
+    func quote(_ item: DiscussionLine, _ role: String, _ text: String) -> String {
+      item.promptHeading(role) + "\n> " + text.replacingOccurrences(of: "\n", with: "\n> ")
     }
     func content(_ item: DiscussionLine) -> String {
       let paths = item.files.map { extraPaths($0, in: item.text) } ?? []
@@ -124,7 +135,7 @@ struct Discussion: Codable {
       guard missing || !replies.isEmpty else { continue }
       guard let turn = turns[item.id] else {
         let reference = item.regarding.map { "（回应" + $0 + "）" } ?? ""
-        blocks.append(quote(item.speaker, reference + content(item)))
+        blocks.append(quote(item, item.speaker, reference + content(item)))
         continue
       }
 
@@ -138,13 +149,13 @@ struct Discussion: Codable {
         if original.isEmpty || ["@GPT", "@Gemini", "@GPT @Gemini"].contains(original) {
           original += "（请接着讨论）"
         }
-        parts.append(quote("第 \(turn) 轮 · 我的原问题", original))
+        parts.append(quote(item, "第 \(turn) 轮 · 我的原问题", original))
       }
       for reply in replies {
         let role = reply.choiceFor == nil ? reply.speaker
           : (reply.speaker == "我" ? "我的选择" : "\(reply.speaker) 追问")
         let label = reply.followUpTo == nil ? role : role + " 补充"
-        parts.append(quote("第 \(turn) 轮 · \(label)", content(reply)))
+        parts.append(quote(reply, "第 \(turn) 轮 · \(label)", content(reply)))
       }
       blocks.append(parts.joined(separator: "\n"))
     }
@@ -164,6 +175,7 @@ struct Discussion: Codable {
     let turn = (lastIssuedTurn ?? turns.values.max() ?? 0) + 1
     lastIssuedTurn = turn
     line.turnNumber = turn
+    line.addedAt = Date()
     line.sharingAtSend = sharing
     if !files.isEmpty { line.files = files }
     let images = inlineImages ? files.filter(isChatImage) : []
@@ -195,7 +207,7 @@ struct Discussion: Codable {
       if !history.isEmpty {
         body += "【群聊记录，仅供参考】\n" + history + "\n\n"
       }
-      body += "【第 \(turn) 轮 · 我】\n"
+      body += line.promptHeading("第 \(turn) 轮 · 我") + "\n"
       return Question(
         target: target, marker: String(marker), text: text, body: body + request, shared: shared,
         line: line, parallel: targets.count == 2, images: images)
@@ -209,6 +221,8 @@ struct Discussion: Codable {
     var question = DiscussionLine(model.rawValue, prompt.question)
     var answer = DiscussionLine(
       "我", answers.isEmpty ? "已跳过" : answers.joined(separator: "、"), regarding: prompt.question)
+    question.addedAt = prompt.receivedAt
+    answer.addedAt = Date()
     question.choiceFor = questionID
     answer.choiceFor = questionID
     lines.append(contentsOf: [question, answer])
@@ -246,13 +260,11 @@ struct Discussion: Codable {
       parallelID: question.parallel ? question.line.id : nil, setting: setting)
     if !question.parallel { answer.singleQuestionID = question.line.id }
     answer.followUpTo = question.followUpTo
-    if question.followUpTo != nil {
-      answer.addedAt = Date()
-      if late {
-        var unread = unreadFollowUps ?? []
-        if !unread.contains(question.line.id) { unread.append(question.line.id) }
-        unreadFollowUps = unread
-      }
+    answer.addedAt = Date()
+    if question.followUpTo != nil && late {
+      var unread = unreadFollowUps ?? []
+      if !unread.contains(question.line.id) { unread.append(question.line.id) }
+      unreadFollowUps = unread
     }
     answer.report = report
     if !files.isEmpty { answer.files = files }
@@ -563,9 +575,9 @@ struct MentionQuery: Equatable {
   }
 }
 
-@Observable final class Room {
+@Observable final class Room: Identifiable {
   let pair: Pair?
-  let independent: IndependentConfig?
+  private(set) var independent: IndependentConfig?
   var sessions = [Participant: String]()
   var jobs = [Participant: CLIJob]()
   var discussion: Discussion
@@ -611,6 +623,15 @@ struct MentionQuery: Equatable {
     independent = config
     discussion = Discussion([])
   }
+  // Jobs already in flight hold their own config and pending label.
+  func updateModels(gpt: ModelOption?, gemini: ModelOption?) {
+    guard let current = independent else { return }
+    independent = IndependentConfig(
+      directory: current.directory, gpt: gpt ?? current.gpt, gemini: gemini ?? current.gemini,
+      additional: current.additional)
+    groups.save(self)
+  }
+
   // Only explicit leading mentions count. A model name in a quotation is not a recipient.
   private var parsed: (recipients: Set<Participant>, body: String) = ([], "")
   private func parse(_ text: String) -> (recipients: Set<Participant>, body: String) {

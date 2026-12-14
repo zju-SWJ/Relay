@@ -149,6 +149,7 @@ struct Workspace: View {
   @AppStorage("stackReplies") private var stackReplies = false
   @State private var hidden = false
   @State private var drawer = false
+  @State private var editingModels: Room?
   @State private var resizeWidth: CGFloat?
   @Environment(\.colorScheme) private var scheme
   @State private var collapsed = Set<String>()
@@ -341,6 +342,7 @@ struct Workspace: View {
         }.frame(maxHeight: .infinity).overlay { TitleDragArea() }
         if canSplit { layoutButton }
         Menu {
+          Button("模型与思考强度…") { editingModels = room }
           actions(entry)
         } label: {
           Image(systemName: "ellipsis")
@@ -430,5 +432,6 @@ struct Workspace: View {
         DispatchQueue.main.async { searching = true }
       }
     }.ignoresSafeArea().frame(minWidth: 520, minHeight: 510)
+      .sheet(item: $editingModels) { room in ModelSettings(room: room) }
   }
 }

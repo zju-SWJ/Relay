@@ -32,6 +32,11 @@ for line in sys.stdin:
     method = request["method"]
     params = request["params"]
     result = {}
+    if method in ("thread/start", "thread/resume", "thread/fork"):
+        gpt_model = params["model"]
+    if method == "session/set_model":
+        assert params["sessionId"] == sid
+        gemini_model = params["modelId"]
     if method == "initialize" and "protocolVersion" in params:
         result = {"agentCapabilities": {"sessionCapabilities": {"fork": {}}}}
     elif method == "model/list":
@@ -71,10 +76,14 @@ for line in sys.stdin:
     elif method == "thread/read":
         result = {"thread": {"id": params["threadId"], "test": sid}}
     elif method == "turn/start":
+        assert params["threadId"] == sid and params["model"] == gpt_model
+        pathlib.Path("GPT.config").write_text(gpt_model + ":" + params.get("effort", ""), encoding="utf-8")
         pathlib.Path("GPT.parts").write_text(json.dumps(params["input"]), encoding="utf-8")
         pathlib.Path("GPT").write_text(params["input"][0]["text"], encoding="utf-8")
         result = {"turn": {"id": turn}}
     elif method == "session/prompt":
+        assert params["sessionId"] == sid
+        pathlib.Path("Gemini.config").write_text(gemini_model, encoding="utf-8")
         pathlib.Path("Gemini.parts").write_text(json.dumps(params["prompt"]), encoding="utf-8")
         pathlib.Path("Gemini").write_text(params["prompt"][0]["text"], encoding="utf-8")
         emit(method="session/update", params={"sessionId": sid, "update": {
