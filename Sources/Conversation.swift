@@ -80,7 +80,7 @@ private struct ReceiptButton: View {
           let scale = size.height / 48
           cg.scaleBy(x: scale, y: scale)
           RelayMark.draw(in: cg, progress: 0, tint: receipt.confirmed ? nil : gray,
-            compact: true, single: receipt.target == .gpt ? .left : .right)
+            single: receipt.target == .gpt ? .left : .right)
         }
       }.frame(width: 16, height: 17)
         .frame(width: 38, height: 26, alignment: .trailing).padding(.trailing, 3)
@@ -119,7 +119,7 @@ private struct SharingGlyph: View, Animatable {
         cg.translateBy(x: size.width / 2, y: size.height / 2)
         let scale = size.width / 86
         cg.scaleBy(x: scale, y: scale)
-        RelayMark.draw(in: cg, progress: progress, tint: progress < 0.5 ? ink : nil, compact: true)
+        RelayMark.draw(in: cg, progress: progress, tint: progress < 0.5 ? ink : nil)
       }
     }.frame(width: 32, height: 32).accessibilityHidden(true)
   }

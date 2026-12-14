@@ -13,23 +13,23 @@ enum RelayMark {
     return v * v * (3 - 2 * v)
   }
 
-  private static func silhouette(_ join: CGFloat) -> CGPath {
+  private static let body: CGPath = {
     let p = CGMutablePath()
     func curve(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat, _ x: CGFloat, _ y: CGFloat) {
       p.addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: a, y: b), control2: CGPoint(x: c, y: d))
     }
     p.move(to: CGPoint(x: -38, y: 14))
     curve(-34, 3, -37, -23, -19, -23)
-    curve(-7, -23, -2 * join, -16.5 - 4 * join, 0, -6 - 5 * join)
-    p.addLine(to: CGPoint(x: 0, y: 14 + 2 * join))
-    curve(0, 20 + join, -2 + join, 22 - 2 * join, -5, 21 - 2 * join)
-    curve(-8, 20 - 2 * join, -10, 16.5, -14.5, 20)
+    curve(-7, -23, 0, -16.5, 0, -6)
+    p.addLine(to: CGPoint(x: 0, y: 14))
+    curve(0, 20, -2, 22, -5, 21)
+    curve(-8, 20, -10, 16.5, -14.5, 20)
     curve(-18, 23.6, -21, 23.6, -25, 20.5)
     curve(-30, 16.4, -31, 22, -35, 21.5)
     curve(-38.7, 21.2, -39.3, 18, -38, 14)
     p.closeSubpath()
     return p
-  }
+  }()
 
   private static let star: CGPath = {
     let path = CGMutablePath()
@@ -61,18 +61,19 @@ enum RelayMark {
   enum Side { case left, right }
 
   // Coordinates are centered, with positive y pointing down.
-  static func draw(in ctx: CGContext, progress: CGFloat, tint: CGColor? = nil, compact: Bool = false,
+  static func draw(in ctx: CGContext, progress: CGFloat, tint: CGColor? = nil,
     single: Side? = nil
   ) {
     let t = single == nil ? progress : 0
     ctx.saveGState()
     defer { ctx.restoreGState() }
     let amount = smooth(t)
-    let distance = (compact ? 8 : 6.5) * (1 - amount) - 0.08 * amount
-    let width = 1 - (compact ? 0.17 : 0.122) * (1 - amount)
-    let body = silhouette(smooth((t - 0.42) / 0.58))
-    let gaze: CGFloat = single == nil ? -2.5 + 3.1 * smooth((t + 0.05) / 0.65) : -4.5
-    let eyeWidth: CGFloat = compact ? 5.7 : 4.65
+    // Leave a gap between the pair and make room for the star above them.
+    let distance = 8 - 4.5 * amount
+    let width = 0.83 + 0.08 * amount
+    ctx.translateBy(x: 0, y: 5.5 * amount)
+    let gaze: CGFloat = single == nil ? -2.5 + 3.1 * smooth((t + 0.05) / 0.65) + 3.2 * amount : -4.5
+    let eyeWidth = 5.7 - 0.9 * amount
     let eyeHeight: CGFloat = 12 - 9 * smooth(1 - abs(t - 0.43) / 0.17)
     for side in [Side.left, .right] where single == nil || side == single {
       let left = side == .left
@@ -105,12 +106,11 @@ enum RelayMark {
       }
       ctx.restoreGState()
     }
-    let radius = (compact ? 10.2 : 8.4) * smooth((t - 0.61) / 0.39)
+    let radius = 8 * smooth((t - 0.61) / 0.39)
     guard radius > 0 else { return }
-    ctx.translateBy(x: 0, y: 0.6)
+    ctx.translateBy(x: 0, y: -30)
     ctx.scaleBy(x: radius, y: radius * 1.12)
-    if tint != nil { ctx.setBlendMode(.clear) }
-    ctx.setFillColor(color(0xffffff))
+    ctx.setFillColor(color(0xF5B400))
     ctx.addPath(star)
     ctx.fillPath()
   }
