@@ -7,6 +7,24 @@ enum Participant: String, CaseIterable, Codable {
   var peer: Participant { self == .gpt ? .gemini : .gpt }
 }
 
+struct ReplyQuote: Codable, Hashable {
+  let sourceID: UUID
+  let author: Participant
+  let text: String
+
+  var reference: String {
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    return "【引用 \(author.rawValue) 的回答，仅供参考】\n" + lines.map { "> " + $0 }.joined(separator: "\n")
+  }
+}
+
+extension Array where Element == ReplyQuote {
+  func including(_ question: String) -> String {
+    guard !isEmpty else { return question }
+    return (map(\.reference) + (question.isEmpty ? [] : [question])).joined(separator: "\n\n")
+  }
+}
+
 struct DiscussionLine: Identifiable, Codable {
   let id: UUID
   let speaker: String
@@ -29,6 +47,20 @@ struct DiscussionLine: Identifiable, Codable {
   let setting: String?
   var files: [URL]?
   var sharingAtSend: Bool?
+  // Keep the first excerpt under the original archive key.
+  private var quote: ReplyQuote?
+  private var additionalQuotes: [ReplyQuote]?
+  var quotes: [ReplyQuote] {
+    get {
+      guard let quote else { return [] }
+      return [quote] + (additionalQuotes ?? [])
+    }
+    set {
+      quote = newValue.first
+      additionalQuotes = newValue.count > 1 ? Array(newValue.dropFirst()) : nil
+    }
+  }
+  var includingQuote: String { quotes.including(text) }
   // Only questions actually sent with a round label have this field.
   var turnNumber: Int?
   var report: RunReport?
@@ -106,11 +138,30 @@ struct Discussion: Codable {
     return turns
   }
 
+  struct HistoryEntry: Identifiable {
+    let line: DiscussionLine
+    let label: String
+    let content: String
+    var id: UUID { line.id }
+    var quoted: String {
+      let text = line.quotes.including(content)
+      return line.promptHeading(label) + "\n> " + text.replacingOccurrences(of: "\n", with: "\n> ")
+    }
+  }
+
+  struct SharedHistory {
+    let unseen: Set<UUID>
+    let blocks: [[HistoryEntry]]
+    var text: String {
+      blocks.map { $0.map(\.quoted).joined(separator: "\n") }.joined(separator: "\n\n")
+    }
+  }
+
   // Group only the outbound quotation. Keep the log and delivery receipts in arrival order.
   private static func quotedHistory(
     _ history: [DiscussionLine], unseen: Set<UUID>, turns: [UUID: Int]
-  ) -> String {
-    guard !unseen.isEmpty else { return "" }
+  ) -> [[HistoryEntry]] {
+    guard !unseen.isEmpty else { return [] }
     var children = [UUID: [DiscussionLine]]()
     var roots = [DiscussionLine]()
     for item in history {
@@ -121,25 +172,25 @@ struct Discussion: Codable {
       }
     }
 
-    func quote(_ item: DiscussionLine, _ role: String, _ text: String) -> String {
-      item.promptHeading(role) + "\n> " + text.replacingOccurrences(of: "\n", with: "\n> ")
+    func quote(_ item: DiscussionLine, _ role: String, _ text: String) -> HistoryEntry {
+      HistoryEntry(line: item, label: role, content: text)
     }
     func content(_ item: DiscussionLine) -> String {
       let paths = item.files.map { extraPaths($0, in: item.text) } ?? []
       return ([item.text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
     }
-    var blocks = [String]()
+    var blocks = [[HistoryEntry]]()
     for item in roots {
       let replies = children[item.id] ?? []
       let missing = unseen.contains(item.id)
       guard missing || !replies.isEmpty else { continue }
       guard let turn = turns[item.id] else {
         let reference = item.regarding.map { "（回应" + $0 + "）" } ?? ""
-        blocks.append(quote(item, item.speaker, reference + content(item)))
+        blocks.append([quote(item, item.speaker, reference + content(item))])
         continue
       }
 
-      var parts = [String]()
+      var parts = [HistoryEntry]()
       // A number alone is meaningful only if the recipient got the numbered question.
       if missing || item.turnNumber == nil {
         var original = missing ? content(item) : item.text
@@ -157,12 +208,25 @@ struct Discussion: Codable {
         let label = reply.followUpTo == nil ? role : role + " 补充"
         parts.append(quote(reply, "第 \(turn) 轮 · \(label)", content(reply)))
       }
-      blocks.append(parts.joined(separator: "\n"))
+      blocks.append(parts)
     }
-    return blocks.joined(separator: "\n\n")
+    return blocks
   }
 
-  mutating func begin(_ targets: [Participant], _ input: String, explicit: Bool = true, files: [URL] = [], inlineImages: Bool = false)
+  private func catchUp(_ target: Participant, lines: [DiscussionLine], turns: [UUID: Int])
+    -> SharedHistory
+  {
+    let known = delivered[target] ?? []
+    let unseen = Set(lines.lazy.map(\.id).filter { !known.contains($0) })
+    return SharedHistory(unseen: unseen, blocks: Self.quotedHistory(lines, unseen: unseen, turns: turns))
+  }
+
+  // Preview the next shared request without issuing a turn or marking anything delivered.
+  func sharingPreview(for target: Participant) -> SharedHistory {
+    catchUp(target, lines: lines.filter { !unconfirmed.contains($0.id) }, turns: priorTurns())
+  }
+
+  mutating func begin(_ targets: [Participant], _ input: String, explicit: Bool = true, files: [URL] = [], inlineImages: Bool = false, quotes: [ReplyQuote] = [])
     -> [Question]
   {
     let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,6 +241,7 @@ struct Discussion: Codable {
     line.turnNumber = turn
     line.addedAt = Date()
     line.sharingAtSend = sharing
+    line.quotes = quotes
     if !files.isEmpty { line.files = files }
     let images = inlineImages ? files.filter(isChatImage) : []
     let references = files.filter { !images.contains($0) }
@@ -191,15 +256,16 @@ struct Discussion: Codable {
         request = references.isEmpty ? "请直接看图描述可见内容，无需调用工具。" : "请查看附件。"
       }
     }
+    request = quotes.including(request)
     if !references.isEmpty {
       request += "\n\n【本机文件】\n" + references.map(\.path).joined(separator: "\n")
     }
     let questions = targets.map { target -> Question in
       let marker = "【讨论 " + UUID().uuidString.prefix(8) + "】"
       let known = delivered[target] ?? []
-      let unseen = Set(historyLines.lazy.map(\.id).filter { !known.contains($0) })
-      let history = Self.quotedHistory(historyLines, unseen: unseen, turns: turns)
-      let shared = unseen.union([line.id])
+      let records = catchUp(target, lines: historyLines, turns: turns)
+      let history = records.text
+      let shared = records.unseen.union([line.id])
       var body = ""
       if sharing && known.isEmpty {
         body = "这是我和 GPT、Gemini 的群聊。" + (targets.count == 2 ? "本轮同时问了双方。":"") + "\n"
@@ -593,6 +659,21 @@ struct MentionQuery: Equatable {
   var loadingFiles = 0
   var fileProblem = ""
   var composing = false
+  var searchJump: UUID?
+  var questionStep: Int?
+  @ObservationIgnored var readingPosition: ReadingPosition?
+  var focusDraft = false
+
+  var draftQuotes = [ReplyQuote]()
+
+  func quoteSelection(_ selection: String, from sourceID: UUID) {
+    let selection = selection.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !selection.isEmpty, let source = discussion.lines.first(where: { $0.id == sourceID }),
+      let author = Participant(rawValue: source.speaker) else { return }
+    let quote = ReplyQuote(sourceID: sourceID, author: author, text: selection)
+    if !draftQuotes.contains(quote) { draftQuotes.append(quote) }
+    focusDraft = true
+  }
   var suggestion: MentionQuery?
   let id: UUID
   var lastActivity = Date()
@@ -655,7 +736,7 @@ struct MentionQuery: Equatable {
   var explicitRecipients: Set<Participant> { parsed.recipients }
   var recipients: Set<Participant> {
     let explicit = explicitRecipients
-    return explicit.isEmpty && (!parsed.body.isEmpty || !attachments.isEmpty) ? Set(Participant.allCases) : explicit
+    return explicit.isEmpty && (!parsed.body.isEmpty || !attachments.isEmpty || !draftQuotes.isEmpty) ? Set(Participant.allCases) : explicit
   }
   var incompleteAddress: Bool { parsed.body.first == "@" || parsed.body.first == "＠" }
   func updateMention(caret: Int? = nil) {
@@ -720,7 +801,7 @@ struct MentionQuery: Equatable {
     let to = recipients
     return loadingFiles == 0 && !sending && !awaitingReceipt && suggestion == nil && !incompleteAddress && !to.isEmpty
       && to.allSatisfy { pending[$0] == nil }
-      && (!attachments.isEmpty || !parsed.body.isEmpty || discussion.canContinue(to))
+      && (!draftQuotes.isEmpty || !attachments.isEmpty || !parsed.body.isEmpty || discussion.canContinue(to))
   }
   func send() {
     guard canSend else { return }
@@ -736,10 +817,15 @@ struct MentionQuery: Equatable {
         return
       }
     }
+    if pair != nil, to.contains(.gemini), !requestNativeAccess() {
+      notice = "请在系统设置中允许 Relay 使用辅助功能，再发送给 Antigravity。"
+      return
+    }
     do { try Draft.validateFiles(attachments) }
     catch { fileProblem = (error as? Fail)?.description ?? "附件不可用。"; return }
     let batch = discussion.begin(targets, parsed.body, explicit: !explicitRecipients.isEmpty,
-      files: attachments, inlineImages: independent != nil)
+      files: attachments, inlineImages: independent != nil, quotes: draftQuotes)
+    draftQuotes.removeAll()
     attachments = []
     fileProblem = ""
     lastActivity = Date()
@@ -835,7 +921,8 @@ struct MentionQuery: Equatable {
     defer { groups.save(self) }
     if discussion.unconfirmed.contains(q.line.id) {
       guard !pending.values.contains(where: { $0.question.line.id == q.line.id }) else { return }
-      if input.isEmpty && attachments.isEmpty {
+      if input.isEmpty && attachments.isEmpty && draftQuotes.isEmpty {
+        draftQuotes = q.line.quotes
         discussion.discard(q)
         attachments = q.line.files ?? []
         input = q.parallel ? q.text : "@" + target.rawValue + " " + q.text

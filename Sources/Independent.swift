@@ -116,6 +116,7 @@ private struct ModelRow: View {
   @State private var options = [ModelOption]()
   @State private var problem = ""
   @State private var loading = false
+  var reveal: () -> Void = {}
 
   private func load() {
     guard !loading, options.isEmpty else { return }
@@ -138,12 +139,15 @@ private struct ModelRow: View {
           } else {
             let key = target == .gpt ? "freshGPT" : "freshGemini"
             let preferred = UserDefaults.standard.string(forKey: key)
-            choice = list.first { $0.key == preferred } ?? list.first {
+            let saved = list.first { $0.key == preferred }
+            if preferred != nil && saved == nil { reveal() }
+            choice = saved ?? list.first {
               $0.name == list.first?.name && $0.effort == "high"
             } ?? list.first
           }
         case .failure(let error):
           problem = (error as? Fail)?.description ?? error.localizedDescription
+          reveal()
         }
       }
     }
@@ -194,6 +198,7 @@ private struct ModelFields: View {
   var current: IndependentConfig?
   @Binding var gpt: ModelOption?
   @Binding var gemini: ModelOption?
+  var reveal: () -> Void = {}
   var body: some View {
     VStack(spacing: 12) {
       HStack(spacing: 14) {
@@ -201,8 +206,8 @@ private struct ModelFields: View {
         Text("模型").frame(maxWidth: .infinity, alignment: .leading)
         Text("思考强度").frame(width: 132, alignment: .leading)
       }.font(.callout).foregroundStyle(.secondary)
-      ModelRow(target: .gpt, current: current?.gpt, choice: $gpt)
-      ModelRow(target: .gemini, current: current?.gemini, choice: $gemini)
+      ModelRow(target: .gpt, current: current?.gpt, choice: $gpt, reveal: reveal)
+      ModelRow(target: .gemini, current: current?.gemini, choice: $gemini, reveal: reveal)
     }
   }
 }
@@ -247,6 +252,7 @@ struct IndependentSetup: View {
   @State var folders = [URL]()
   @State var gpt: ModelOption?
   @State var gemini: ModelOption?
+  @State var expanded = false
   func chooseFolder(adding: Bool) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
@@ -301,7 +307,29 @@ struct IndependentSetup: View {
       Text("新建群聊").font(.system(size: 23, weight: .semibold))
       Text("GPT 和 Gemini 都可以按各自权限读写这些文件夹。").font(.system(size: 14)).foregroundStyle(.secondary)
       projects
-      ModelFields(gpt: $gpt, gemini: $gemini)
+      VStack(alignment: .leading, spacing: expanded ? 12 : 0) {
+        Button {
+          expanded.toggle()
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption)
+            Text("模型与思考强度").fontWeight(.medium)
+            Spacer()
+            if !expanded {
+              if let gpt, let gemini {
+                Text("GPT \(gpt.detail)　 Gemini \(gemini.detail)").foregroundStyle(.secondary).lineLimit(1)
+              } else {
+                Text("正在读取…").foregroundStyle(.secondary)
+              }
+            }
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
+        // Keep both catalogues mounted so a disclosure never restarts the CLIs.
+        ModelFields(gpt: $gpt, gemini: $gemini) { expanded = true }
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(height: expanded ? nil : 0).clipped()
+          .allowsHitTesting(expanded).accessibilityHidden(!expanded)
+      }
       Divider()
       HStack {
         Text("聊天记录保存在本机。").font(.callout).foregroundStyle(.secondary)
@@ -341,7 +369,7 @@ func chooseIndependent() -> IndependentConfig? {
   let window = RelayWindow(title: "新建群聊")
   window.titleVisibility = .hidden
   window.titlebarAppearsTransparent = true
-  window.present(view)
+  window.present(view, fitContent: true)
   return result
 }
 

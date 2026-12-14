@@ -16,6 +16,19 @@ enum ReadingWindow: String {
   }
 }
 
+// Textual exposes the selection via copy: only. Never use stale clipboard
+// contents as a quote, or overwrite a newer copy from another application.
+func copiedSelection(on board: NSPasteboard, copy: () -> Bool) -> String? {
+  let before = board.changeCount
+  let saved = clipboardSnapshot(board)
+  guard board.changeCount == before, copy() else { return nil }
+  let written = board.changeCount
+  guard written == before + 1, board.types?.contains(.html) == true else { return nil }
+  defer { restoreClipboard(board, saved, written) }
+  let text = board.string(forType: .string)
+  return board.changeCount == written ? text : nil
+}
+
 final class RelayWindow: NSWindow, NSWindowDelegate {
   init(title: String, resizable: Bool = false) {
     super.init(
@@ -41,7 +54,42 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   }
   var commandHandler: ((String) -> Bool)?
   var composingRoom: (() -> Room?)?
+  // Textual 0.5 builds its own AppKit menu and consumes rightMouseDown.
+  // Extend only that menu, preserving its selection hit testing and copy action.
+  func selectionMenu(for event: NSEvent) -> NSMenu? {
+    guard let room = composingRoom?(), let contentView,
+      let view = contentView.hitTest(event.locationInWindow),
+      String(reflecting: type(of: view)) == "Textual.NSTextInteractionView",
+      let sourceID = ReplySource.find(in: contentView, at: event.locationInWindow),
+      let menu = view.menu(for: event),
+      menu.items.contains(where: { $0.action == #selector(NSText.copy(_:)) })
+    else { return nil }
+    guard makeFirstResponder(view) else { return nil }
+    menu.addItem(.separator())
+    let item = menu.addItem(withTitle: "引用", action: #selector(quoteAnswer(_:)), keyEquivalent: "")
+    item.target = self
+    item.representedObject = (room.id, sourceID)
+    return menu
+  }
+
+  @objc private func quoteAnswer(_ item: NSMenuItem) {
+    guard let room = composingRoom?(), let (id, sourceID) = item.representedObject as? (UUID, UUID),
+      room.id == id, let view = firstResponder as? NSView,
+      String(reflecting: type(of: view)) == "Textual.NSTextInteractionView"
+    else { return }
+    if let text = copiedSelection(on: .general, copy: {
+      NSApp.sendAction(#selector(NSText.copy(_:)), to: view, from: item)
+    }) {
+      room.quoteSelection(text, from: sourceID)
+    }
+  }
+
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
+      let menu = selectionMenu(for: event), let view = firstResponder as? NSView {
+      NSMenu.popUpContextMenu(menu, with: event, for: view)
+      return
+    }
     if event.type == .keyDown, let editor = firstResponder as? NSTextView, !editor.hasMarkedText(),
       let room = composingRoom?(), room.composing
     {
@@ -82,9 +130,9 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
         display: false)
     }
   }
-  func present<Content: View>(_ content: Content, reading: ReadingWindow? = nil) {
+  func present<Content: View>(_ content: Content, reading: ReadingWindow? = nil, fitContent: Bool = false) {
     let host = NSHostingView(rootView: content)
-    host.sizingOptions = [.minSize]
+    host.sizingOptions = fitContent ? [.minSize, .maxSize] : [.minSize]
     contentView = host
     if let reading {
       fitForReading(reading)

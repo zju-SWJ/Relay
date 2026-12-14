@@ -35,9 +35,8 @@ func log(_ line: String) {
     try? h.close()
   }
 }
-func permissions() {
-  let trusted = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-  log("accessibility=\(trusted)")
+func requestNativeAccess() -> Bool {
+  AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
 }
 struct Fail: Error, CustomStringConvertible {
   let description: String
@@ -380,7 +379,7 @@ let controls = PairControls()
 let nativeQueue = DispatchQueue(label: "Relay.native", qos: .userInitiated)
 
 func identifyPair() throws -> Pair {
-  guard AXIsProcessTrusted() else { throw Fail("需要 Relay 辅助功能权限") }
+  guard requestNativeAccess() else { throw Fail("需要 Relay 辅助功能权限") }
   let ag = try rootForAG()
   _ = try activateAG()
   let current = try currentAG(ag)
@@ -575,7 +574,7 @@ func setupPairs() {
 func transfer(_ source: NSRunningApplication) throws {
   guard let id = source.bundleIdentifier, [agID, codexID].contains(id), isFront(id)
   else { throw Skip() }
-  guard AXIsProcessTrusted() else { throw Fail("需要 Relay 辅助功能权限") }
+  guard requestNativeAccess() else { throw Fail("需要 Relay 辅助功能权限") }
   let pair: Pair
   let messages: [Message]
   let model = id == codexID ? "GPT" : "Gemini"
@@ -744,7 +743,6 @@ func start() {
     badge.button?.setAccessibilityLabel("Relay")
     log("已加载 Relay 菜单栏图标")
   }
-  permissions()
   setupPairs()
   app.delegate = controls
   installMainMenu()

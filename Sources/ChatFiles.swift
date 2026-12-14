@@ -161,12 +161,18 @@ extension Room {
 
 struct AttachmentStrip: View {
   let files: [URL]
-  var independent = false
   var reply = false
   @State private var preview: URL?
   @State private var missing = false
   var remove: ((URL) -> Void)?
+
+  var tileSize: CGSize? {
+    guard files.contains(where: isChatImage) else { return nil }
+    return reply ? CGSize(width: 160, height: 112) : CGSize(width: 112, height: 84)
+  }
+
   var body: some View {
+    let tile = tileSize
     ScrollView(.horizontal) {
       HStack(spacing: 8) {
         ForEach(files, id: \.self) { file in
@@ -175,13 +181,9 @@ struct AttachmentStrip: View {
               guard readableFile(file) else { missing = true; return }
               preview = file
             } label: {
-              HStack(spacing: 8) {
-                FileThumbnail(file: file, large: reply)
-                if !isChatImage(file) {
-                  Text(verbatim: file.lastPathComponent).font(.system(size: 13, weight: .medium))
-                    .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
-                }
-              }.contentShape(Rectangle())
+              FileThumbnail(file: file, tile: tile)
+                .frame(width: tile?.width, height: tile?.height)
+                .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("预览 " + file.lastPathComponent)
               .contextMenu {
                 Button("在访达中显示") {
@@ -200,7 +202,7 @@ struct AttachmentStrip: View {
           }.padding(6).background(
             Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10)
           )
-          .help(file.path).questionBorder(independent, radius: 10)
+          .help(file.path)
         }
       }
     }.scrollIndicators(.hidden).defaultScrollAnchor(remove == nil && !reply ? .trailing : .leading)
@@ -213,26 +215,38 @@ struct AttachmentStrip: View {
 
 private struct FileThumbnail: View {
   let file: URL
-  let large: Bool
+  let tile: CGSize?
   @State private var thumbnail: CGImage?
   var body: some View {
-    if isChatImage(file) {
+    if let tile, isChatImage(file) {
       Group {
         if let thumbnail {
           Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
         } else {
           Image(systemName: "photo").foregroundStyle(.secondary)
         }
-      }.frame(width: large ? 160 : 66, height: large ? 112 : 46).clipShape(RoundedRectangle(cornerRadius: 5))
+      }.clipShape(RoundedRectangle(cornerRadius: 5))
         .task(id: file) {
           let url = file
-          let pixels = large ? 384 : 160
+          let pixels = tile.width > 112 ? 384 : 256
           thumbnail = await Task.detached(priority: .utility) { imagePreview(url, pixels: pixels) }
             .value
         }
     } else {
-      Image(nsImage: NSWorkspace.shared.icon(forFile: file.path)).resizable().frame(
-        width: 28, height: 28)
+      let icon = Image(nsImage: NSWorkspace.shared.icon(forFile: file.path)).resizable()
+      let name = Text(verbatim: file.lastPathComponent).font(.system(size: 13, weight: .medium))
+        .truncationMode(.middle)
+      if tile != nil {
+        VStack(spacing: 6) {
+          icon.frame(width: 36, height: 36)
+          name.lineLimit(2).multilineTextAlignment(.center)
+        }
+      } else {
+        HStack(spacing: 8) {
+          icon.frame(width: 28, height: 28)
+          name.lineLimit(1).frame(maxWidth: 180)
+        }
+      }
     }
   }
 }

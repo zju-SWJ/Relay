@@ -19,6 +19,13 @@ struct TitleDragArea: NSViewRepresentable {
 }
 
 extension GroupHistory {
+  func workspaceView() -> NSHostingView<Workspace> {
+    let host = NSHostingView(rootView: Workspace(history: self))
+    // An empty option set resets the window minimum to zero after first layout.
+    host.sizingOptions = [.minSize]
+    return host
+  }
+
   func present() {
     if window == nil {
       let panel = RelayWindow(title: "Relay", resizable: true)
@@ -28,16 +35,17 @@ extension GroupHistory {
       panel.titlebarAppearsTransparent = true
       panel.backgroundColor = .textBackgroundColor
       panel.collectionBehavior.insert(.fullScreenPrimary)
-      let host = NSHostingView(rootView: Workspace(history: self))
-      host.sizingOptions = []
-      panel.contentMinSize = NSSize(width: 520, height: 510)
-      panel.contentView = host
+      panel.contentView = workspaceView()
       panel.fitForReading(.discussion)
       panel.commandHandler = { [weak panel, weak self] key in
         switch key {
         case "v":
           guard let room = self?.active, room.composing else { return false }
           return room.pasteAttachments(.general)
+        case "[", "]":
+          guard let room = self?.active, self?.loading == nil,
+            (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+          room.questionStep = key == "[" ? -1 : 1
         case "f": NotificationCenter.default.post(name: .relayFind, object: nil)
         case "w": panel?.performClose(nil)
         case "n": controls.openIndependent()
@@ -146,6 +154,16 @@ private struct ChatRow<Actions: View>: View {
 struct Workspace: View {
   @ObservedObject var history: GroupHistory
   @State private var query = ""
+  @State private var hits = [MessageMatch]()
+  @State private var currentOnly = false
+  @State private var searched: SearchKey?
+  @State private var hitLimit = 50
+  private struct SearchKey: Equatable {
+    let text: String
+    let limit: Int
+    let entries: Int
+    let roomID: UUID?
+  }
   @AppStorage("stackReplies") private var stackReplies = false
   @State private var hidden = false
   @State private var drawer = false
@@ -223,8 +241,11 @@ struct Workspace: View {
     }
   }
   private var list: some View {
-    let matches = recent
-    let matched = pairs
+    let scoped = currentOnly && !key.isEmpty && history.active != nil
+    let request = SearchKey(text: key, limit: hitLimit, entries: scoped ? 0 : history.entries.count,
+      roomID: scoped ? history.active?.id : nil)
+    let matches = scoped ? [] : recent
+    let matched = scoped ? [] : pairs
     let names = Dictionary(
       uniqueKeysWithValues: PairStore.labels(history.pairs).map { ($0.pair.thread, $0.title) })
     return ScrollViewReader { reader in
@@ -259,11 +280,43 @@ struct Workspace: View {
               }
             }
           }
-          if matches.isEmpty && matched.isEmpty {
-            Text(key.isEmpty ? "还没有对话" : "没有匹配的对话").foregroundStyle(.secondary).padding(.top, 20)
+          if !key.isEmpty && (searched?.text != key || searched?.roomID != request.roomID) {
+            Text("正在搜索消息…").foregroundStyle(.secondary)
+          } else if !key.isEmpty && !hits.isEmpty {
+            section("消息") {
+              ForEach(hits.prefix(hitLimit)) { hit in
+                Button {
+                  query = ""
+                  open { history.open(hit.roomID, at: hit.id) }
+                } label: {
+                  VStack(alignment: .leading, spacing: 4) {
+                    if !scoped { Text(verbatim: hit.title).lineLimit(1).fontWeight(.medium) }
+                    Text(verbatim: hit.snippet).lineLimit(2).font(.callout).foregroundStyle(.secondary)
+                  }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 11).padding(.vertical, 7).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+              }
+              if hits.count > hitLimit {
+                Button("显示更多结果") { hitLimit += 50 }.buttonStyle(.link)
+              }
+            }
+          } else if matches.isEmpty && matched.isEmpty {
+            Text(key.isEmpty ? "还没有对话" : "没有匹配结果").foregroundStyle(.secondary).padding(.top, 20)
           }
         }.padding(.horizontal, 12).padding(.vertical, 12)
-      }.onChange(of: history.active?.id) { _, id in
+      }
+      .onChange(of: key) { hitLimit = 50 }
+      .onChange(of: currentOnly) { hitLimit = 50 }
+      .task(id: request) {
+        let term = request.text
+        guard !term.isEmpty else { hits = []; searched = nil; return }
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        let result = await history.messageSearch(currentOnly: scoped).matches(term, limit: request.limit + 1)
+        guard !Task.isCancelled, term == key else { return }
+        hits = result
+        searched = request
+      }
+      .onChange(of: history.active?.id) { _, id in
         guard let id else { return }
         if let pair = history.active?.pair {
           collapsed.remove("已配对")
@@ -292,7 +345,7 @@ struct Workspace: View {
       }.buttonStyle(.plain).keyboardShortcut("n").padding(.horizontal, 21)
       HStack(spacing: 7) {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("搜索对话或文件夹", text: $query).textFieldStyle(.plain).focused($searching)
+        TextField("搜索对话、消息或文件夹", text: $query).textFieldStyle(.plain).focused($searching)
         if !query.isEmpty {
           Button {
             query = ""
@@ -304,6 +357,12 @@ struct Workspace: View {
       }.padding(.horizontal, 9).frame(height: 32)
         .background(Color.primary.opacity(0.033), in: RoundedRectangle(cornerRadius: 9))
         .padding(.horizontal, 14).padding(.top, 5).padding(.bottom, 8)
+      if history.active != nil && (searching || !key.isEmpty) {
+        Picker("搜索范围", selection: $currentOnly) {
+          Text("全部对话").tag(false)
+          Text("当前对话").tag(true)
+        }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 14)
+      }
       list
       Button {
         controls.setKeys()
@@ -314,7 +373,9 @@ struct Workspace: View {
       }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.horizontal, 21)
     }.frame(width: 260)
       .background(scheme == .dark ? Color(white: 0.115) : Color(white: 0.978))
-      .onChange(of: query) { _, value in if !value.isEmpty { collapsed.removeAll() } }
+      .onChange(of: query) { _, value in
+        if value.isEmpty { currentOnly = false } else { collapsed.removeAll() }
+      }
       .onChange(of: searching) { _, value in
         if value { history.active?.suggestion = nil }
       }
@@ -431,7 +492,7 @@ struct Workspace: View {
         if narrow { drawer = true } else { hidden = false }
         DispatchQueue.main.async { searching = true }
       }
-    }.ignoresSafeArea().frame(minWidth: 520, minHeight: 510)
+    }.ignoresSafeArea().frame(minWidth: 480, minHeight: 510)
       .sheet(item: $editingModels) { room in ModelSettings(room: room) }
   }
 }

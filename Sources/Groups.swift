@@ -9,6 +9,8 @@ struct GroupRecord: Codable {
   let discussion: Discussion
   let sessions: [Participant: String]
   let draft: String
+  let draftQuote: ReplyQuote?
+  private let additionalDraftQuotes: [ReplyQuote]?
   let files: [URL]?
   let interrupted: [Participant]
   let followUps: [FollowUp]?
@@ -22,6 +24,8 @@ struct GroupRecord: Codable {
     discussion = room.discussion
     sessions = room.sessions
     draft = room.input
+    draftQuote = room.draftQuotes.first
+    additionalDraftQuotes = room.draftQuotes.count > 1 ? Array(room.draftQuotes.dropFirst()) : nil
     files = room.attachments.isEmpty ? nil : room.attachments
     followUps = room.followUps.isEmpty ? nil : room.followUps
     interrupted = Participant.allCases.filter { room.pending[$0] != nil }
@@ -42,6 +46,7 @@ struct GroupRecord: Codable {
     room.sessions = sessions
     room.followUps = followUps ?? []
     room.input = draft
+    if let draftQuote { room.draftQuotes = [draftQuote] + (additionalDraftQuotes ?? []) }
     room.attachments = files ?? []
     if !interrupted.isEmpty {
       room.notice =
@@ -73,6 +78,45 @@ struct GroupStorage {
   }
 }
 
+struct MessageMatch: Identifiable {
+  let id: UUID
+  let roomID: UUID
+  let title: String
+  let snippet: String
+}
+
+// Capture immutable arrays on the main thread. Scan one archive at a time on
+// the cooperative executor, without restoring rooms or scheduling their jobs.
+struct MessageSearch {
+  struct Source {
+    let id: UUID
+    let title: String
+    let live: [DiscussionLine]?
+  }
+  let sources: [Source]
+  let storage: GroupStorage
+
+  func matches(_ query: String, limit: Int) async -> [MessageMatch] {
+    guard !query.isEmpty, limit > 0 else { return [] }
+    var result = [MessageMatch]()
+    for source in sources {
+      if Task.isCancelled { return [] }
+      guard let lines = source.live ?? (try? storage.read(source.id).discussion.lines) else { continue }
+      for line in lines.reversed() {
+        if Task.isCancelled { return [] }
+        let text = line.includingQuote
+        guard let range = text.range(of: query, options: .caseInsensitive) else { continue }
+        let start = text.index(range.lowerBound, offsetBy: -9, limitedBy: text.startIndex) ?? text.startIndex
+        let snippet = text[start...].prefix(72).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        result.append(MessageMatch(id: line.id, roomID: source.id, title: source.title,
+          snippet: line.speaker + " · " + (start == text.startIndex ? "" : "…") + snippet))
+        if result.count == limit { return result }
+      }
+    }
+    return result
+  }
+}
+
 let groups = GroupHistory()
 final class GroupHistory: ObservableObject {
   struct Entry: Equatable, Identifiable {
@@ -101,6 +145,8 @@ final class GroupHistory: ObservableObject {
   private var deleted = Set<UUID>()
   private var writes = [UUID: UUID]()
   private var selectionTicket = UUID()
+  // Inactive rooms can be unloaded after saving. Keep only their scroll bookmarks.
+  private var bookmarks = [UUID: ReadingPosition]()
 
   func room(for pair: Pair) -> Room? {
     rooms.values.first { $0.pair?.sameChats(pair) == true }
@@ -157,12 +203,38 @@ final class GroupHistory: ObservableObject {
     if let record = GroupRecord(room), entries[room.id] == nil {
       entries[room.id] = Entry(record)
     }
+    if let previous { bookmarks[previous.id] = previous.readingPosition }
+    room.readingPosition = bookmarks.removeValue(forKey: room.id)
     active = room
     if let previous { save(previous) }
   }
 
-  func open(_ id: UUID) {
+  func messageSearch(currentOnly: Bool = false) -> MessageSearch {
+    if currentOnly {
+      let sources = active.map { room in
+        [MessageSearch.Source(id: room.id,
+          title: room.pair?.displayName ?? entries[room.id]?.title ?? "当前对话",
+          live: room.discussion.lines)]
+      } ?? []
+      return MessageSearch(sources: sources, storage: storage)
+    }
+    var sources = entries.values.sorted { $0.date > $1.date }.map {
+      MessageSearch.Source(id: $0.id, title: $0.title, live: rooms[$0.id]?.discussion.lines)
+    }
+    for room in rooms.values {
+      if let pair = room.pair {
+        sources.append(.init(id: room.id, title: pair.displayName, live: room.discussion.lines))
+      }
+    }
+    if let index = sources.firstIndex(where: { $0.id == active?.id }) {
+      sources.insert(sources.remove(at: index), at: 0)
+    }
+    return MessageSearch(sources: sources, storage: storage)
+  }
+
+  func open(_ id: UUID, at message: UUID? = nil) {
     if let room = rooms[id] {
+      room.searchJump = message
       select(room)
       return
     }
@@ -179,7 +251,9 @@ final class GroupHistory: ObservableObject {
           ask("无法打开群聊", "请检查本机记录是否仍然可用。")
           return
         }
-        select(record.restored())
+        let room = record.restored()
+        room.searchJump = message
+        select(room)
       }
     }
   }
@@ -188,7 +262,7 @@ final class GroupHistory: ObservableObject {
     guard rooms[room.id] === room, let record = GroupRecord(room) else { return }
     let entry = Entry(record)
     if entries[record.id] != entry { entries[record.id] = entry }
-    if record.discussion.lines.isEmpty && record.draft.isEmpty && record.files == nil && record.sessions.isEmpty
+    if record.discussion.lines.isEmpty && record.draft.isEmpty && record.draftQuote == nil && record.files == nil && record.sessions.isEmpty
       && room.loadingFiles == 0 && record.customTitle == nil && active !== room
     {
       forget(room.id)
@@ -226,6 +300,7 @@ final class GroupHistory: ObservableObject {
     try? FileManager.default.removeItem(at: Room.imageDirectory(room.id))
     if active === room { active = nil }
     rooms[room.id] = nil
+    bookmarks[room.id] = nil
   }
   func forget(_ id: UUID) {
     guard entries[id] != nil else { return }
@@ -239,6 +314,7 @@ final class GroupHistory: ObservableObject {
     }
     if active?.id == id { active = nil }
     writes[id] = nil
+    bookmarks[id] = nil
     deleted.insert(id)
     entries[id] = nil
     let room = rooms.removeValue(forKey: id)

@@ -1,3 +1,4 @@
+import SwiftUI
 var menuBuildCount = 0
 let observer = NotificationCenter.default.addObserver(
   forName: NSMenu.didAddItemNotification, object: menu, queue: nil
@@ -13,6 +14,99 @@ func waitUntil(_ condition: () -> Bool) -> Bool {
     RunLoop.main.run(until: Date().addingTimeInterval(0.02))
   }
   return condition()
+}
+do {
+  let history = GroupHistory()
+  let old = Room(independent: mockConfig)
+  let q = old.discussion.begin([.gpt], "档案里的问题")[0]
+  old.discussion.accept(q, reply: String(repeating: "前文", count: 120) + "SearchKey\n找到")
+  let reply = old.discussion.lines.last!
+  history.select(old)
+  let active = Room(fixture, [DiscussionLine("Gemini", "SEARCHKEY 临时消息")])
+  history.select(active)
+  check(waitUntil { history.rooms[old.id] == nil }, "全文检索测试先释放历史群聊")
+  let scopedSearch = history.messageSearch(currentOnly: true)
+  check(scopedSearch.sources.map(\.id) == [active.id] && scopedSearch.sources.first?.live?.count == 1,
+    "只查当前对话时跳过归档和其他对话")
+  let search = history.messageSearch()
+  var results: [MessageMatch]?
+  Task { @MainActor in results = await search.matches("searchkey", limit: 10) }
+  check(waitUntil { results != nil }, "全文检索异步返回")
+  check(results?.map(\.roomID) == [active.id, old.id] && results?.last?.id == reply.id
+    && results?.last?.snippet.contains("SearchKey 找到") == true, "先查活动对话，再查归档，截取匹配片段")
+  check(history.rooms[old.id] == nil && history.active === active, "只搜索不打开历史会话")
+  history.open(old.id, at: reply.id)
+  check(waitUntil { history.active?.searchJump == reply.id }, "异步打开归档后定位原回复")
+  let rows = ResponseGroup.make(old.discussion.lines)
+  check(rows.first(where: { $0.contains(reply.id) })?.id == .replies(q.line.id), "搜索定位到回答所在轮次")
+  history.open(old.id, at: q.line.id)
+  check(history.active?.searchJump == q.line.id, "当前对话也能再次定位")
+  history.forget(old.id)
+}
+do {
+  let room = Room(independent: mockConfig)
+  let panel = RelayWindow(title: "选区引用")
+  let line = DiscussionLine("GPT", "这段文字是回答")
+  room.discussion = Discussion([line])
+  let host = NSHostingView(rootView: ResponseBody(text: line.text, sourceID: line.id))
+  panel.contentView = host
+  panel.setContentSize(NSSize(width: 340, height: 90))
+  panel.composingRoom = { room }
+  panel.alphaValue = 0
+  panel.orderFront(nil)
+  defer { panel.orderOut(nil) }
+  var menu: NSMenu?
+  check(waitUntil {
+    let point = host.convert(NSPoint(x: 15, y: host.bounds.midY), to: nil)
+    let click = NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
+      timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+    menu = panel.selectionMenu(for: click)
+    return menu != nil
+  }, "可以从实际渲染的回答中打开选区菜单")
+  check(menu?.items.filter { $0.target === panel }.map(\.title) == ["引用"], "只添加一个引用操作")
+  check(menu?.items.contains(where: { $0.action == #selector(NSText.copy(_:)) }) == true,
+    "引用菜单保留系统复制选项")
+  let add = menu?.item(withTitle: "引用")?.representedObject as? (UUID, UUID)
+  check(add?.0 == room.id && add?.1 == line.id, "引用只绑定群聊和原回答")
+  room.input = "@Gemini "
+  room.quoteSelection("文字", from: line.id)
+  let saved = try JSONEncoder().encode(GroupRecord(room)!)
+  let reopened = try JSONDecoder().decode(GroupRecord.self, from: saved).restored()
+  check(reopened.input == "@Gemini " && reopened.draftQuotes == room.draftQuotes, "重开时保留引用草稿")
+  check(!String(decoding: saved, as: UTF8.self).contains("additionalDraftQuotes"), "单段草稿仍使用原归档字段")
+  let peer = DiscussionLine("Gemini", "另一个观点")
+  reopened.discussion.lines.append(peer)
+  reopened.quoteSelection(peer.text, from: peer.id)
+  let history = GroupHistory()
+  history.select(reopened)
+  reopened.readingPosition = ReadingPosition(row: .message(peer.id), offset: 42)
+  history.select(Room(fixture, []))
+  check(waitUntil { history.rooms[reopened.id] == nil }, "切走后多段草稿成功保存并释放")
+  history.open(reopened.id)
+  check(waitUntil { history.active?.id == reopened.id } && history.active?.draftQuotes == reopened.draftQuotes
+    && history.active?.input == "@Gemini ", "重新打开后还原多个来源和接收方")
+  check(history.active?.readingPosition?.row == .message(peer.id)
+    && history.active?.readingPosition?.offset == 42, "释放群聊后仍能恢复阅读位置")
+  check(try JSONDecoder().decode(GroupRecord.self, from: JSONEncoder().encode(GroupRecord(reopened)!))
+    .restored().readingPosition == nil, "阅读位置不写入群聊归档")
+  history.forget(reopened.id)
+  reopened.draftQuotes.removeAll()
+  check(reopened.input == "@Gemini " && reopened.discussion.lines.count == 2, "移除引用保留输入和原回答")
+}
+do {
+  let panel = RelayWindow(title: "Relay", resizable: true)
+  panel.styleMask.formUnion([.miniaturizable, .fullSizeContentView])
+  let history = GroupHistory()
+  panel.contentView = history.workspaceView()
+  panel.setContentSize(NSSize(width: 880, height: 650))
+  panel.alphaValue = 0
+  panel.orderFront(nil)
+  defer { panel.orderOut(nil) }
+  check(waitUntil { panel.minSize.width == 480 }, "窗口显示后仍有与布局一致的最小宽度")
+  panel.setFrame(NSRect(x: 0, y: 0, width: 183, height: 650), display: true)
+  // AppKit applies the hosting view's minimum on the next layout pass.
+  check(waitUntil { panel.frame.width == 480 && panel.contentView?.bounds.width == 480 },
+        "窗口与内容缩到相同的最小宽度")
 }
 do {
   let r = Room(independent: mockConfig)

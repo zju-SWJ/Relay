@@ -186,13 +186,13 @@ do {
   var live = [Participant: Pending]()
   for item in q { live[item.target] = Pending(question: item, phase: .searching) }
   let start = ResponseGroup.make(thread.lines, pending: live).last!
-  check(start.separate && start.models == [.gpt, .gemini] && start.first == nil, "发送即展示两边进度和隔墙")
+  check(start.separate && start.models == [.gpt, .gemini] && start.first == nil, "发送即展示两边进度和独立标记")
   thread.sharing = true
   thread.accept(q[1], reply: "先到")
   live[.gemini] = nil
   let partial = ResponseGroup.make(thread.lines, pending: live).last!
   check(partial.id == start.id && partial.separate && partial.waiting[.gpt]?.phase == .searching
-    && partial.answer(.gemini)?.text == "先到", "状态原位变成正文，切换不修改旧墙")
+    && partial.answer(.gemini)?.text == "先到", "状态原位变成正文，切换不修改原提问模式")
   let next = thread.begin([.gemini], "继续")[0]
   live[.gemini] = Pending(question: next, phase: .reading)
   let rows = ResponseGroup.make(thread.lines, pending: live)
@@ -448,11 +448,58 @@ do {
   room.pending[.gpt] = nil
   check(refreshed.value, "回答完成会刷新历史")
 }
+do {
+  let pdf = base.appendingPathComponent("摘要.pdf")
+  let image = base.appendingPathComponent("插图.png")
+  check(AttachmentStrip(files: [pdf]).tileSize == nil, "纯文档保留紧凑排列")
+  check(AttachmentStrip(files: [pdf, image]).tileSize == CGSize(width: 112, height: 84), "混合附件与图片等高")
+  check(AttachmentStrip(files: [image, pdf], reply: true).tileSize == CGSize(width: 160, height: 112),
+    "模型回复的混合附件沿用大图尺寸")
+}
+check(DraftQuoteLayout.cardWidth(in: 1200, count: 2) == 596, "宽窗两段引用均分可用宽度")
+check(DraftQuoteLayout.cardWidth(in: 1000, count: 3) == 328, "三段引用扣除两个间距后均分")
+check(DraftQuoteLayout.cardWidth(in: 360, count: 2) == 176, "窄窗仍能并排显示两段引用")
+check(DraftQuoteLayout.cardWidth(in: 360, count: 3) == 176, "窄窗多段引用显示两张完整卡片")
+check(DraftQuoteLayout.cardWidth(in: 496, count: 4) == 160, "恰好放下三张最小引用卡片")
+check(DraftQuoteLayout.cardWidth(in: 495, count: 4) == 243.5, "不足三张时均分为两张")
+check(DraftQuoteLayout.cardWidth(in: 0, count: 0) == 0, "清空引用时不计算无效宽度")
+check(questionWidth(in: 480) == 280, "窄窗提问保留约三成留白")
+check(questionWidth(in: 1400) == 640, "宽窗提问限制行长")
+check(questionWidth(in: 0) == 0, "初始测量不产生负宽度")
 check(replyFooterOffset(rowHeight: 1600, columnHeight: 1600) == 0, "等高回答不移动底栏")
 check(replyFooterOffset(rowHeight: 1600, columnHeight: 1520) == 80, "小幅高差只对齐底部操作")
 check(replyFooterOffset(rowHeight: 1600, columnHeight: 1488) == 112, "对齐间距上限")
 check(replyFooterOffset(rowHeight: 1600, columnHeight: 1487) == 0, "超出间距上限时底栏紧跟回答")
 check(replyFooterOffset(rowHeight: 1600, columnHeight: 240) == 0, "短回答的底栏留在正文下方")
+func transcriptEnd(_ offset: CGFloat, inset: CGFloat) -> Bool {
+  ScrollGeometry(contentOffset: CGPoint(x: 0, y: offset), contentSize: CGSize(width: 480, height: 900),
+    contentInsets: EdgeInsets(top: 0, leading: 0, bottom: inset, trailing: 0),
+    containerSize: CGSize(width: 480, height: 600)).atTranscriptEnd
+}
+check(transcriptEnd(300, inset: 0), "没有输入区时滚到正文末尾")
+check(!transcriptEnd(300, inset: 106), "末尾藏在输入区下方时仍可跳到最新消息")
+check(transcriptEnd(406, inset: 106), "正文滚到单行输入框上方")
+check(!transcriptEnd(406, inset: 259), "输入框增高后重新计算底部")
+check(transcriptEnd(555, inset: 259), "带附件时保留四点滚动容差")
+do {
+  check(streamingSuffix("初稿", after: "") == "初稿", "流式首段")
+  check(streamingSuffix("相同", after: "相同") == "", "流式重复帧")
+  check(streamingSuffix("", after: "删除") == nil, "流式缩短重排")
+  check(streamingSuffix("改写", after: "原文") == nil, "流式替换重排")
+  check(streamingSuffix("e\u{301}🎉", after: "e") == "\u{301}🎉", "流式增量保留组合字符")
+  check(streamingSuffix("é🎉", after: "e\u{301}") == nil, "等价但编码不同的前缀需替换")
+  var thread = Discussion([])
+  let a = thread.begin(Participant.allCases, "问题", explicit: false)
+  for q in a { thread.accept(q, reply: "回答") }
+  thread.lines.append(DiscussionLine("我", "澄清", regarding: "请确认"))
+  let b = thread.begin([.gpt], "问题", explicit: false)[0]
+  let rows = ResponseGroup.make(thread.lines)
+  check(ResponseGroup.adjacentQuestion(rows, from: nil, forward: false) == b.line.id, "从底部跳到最近提问")
+  check(ResponseGroup.adjacentQuestion(rows, from: .message(b.line.id), forward: false) == a[0].line.id, "上一问跳过澄清和双答")
+  check(ResponseGroup.adjacentQuestion(rows, from: .replies(a[0].line.id), forward: true) == b.line.id, "回答中跳到下一问")
+  check(ResponseGroup.adjacentQuestion(rows, from: .message(a[0].line.id), forward: false) == nil, "首问不循环")
+}
+
 check(!ReplyStart.canJump(height: 800, visibleTop: -10), "回答在下方时不显示回到开头")
 check(!ReplyStart.canJump(height: 800, visibleTop: 20), "标题仍可见时隐藏上箭头")
 check(ReplyStart.canJump(height: 800, visibleTop: 320), "阅读中段时可跳回回答开头")
@@ -888,6 +935,10 @@ do {
   let restored = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
   check(restored.lines.map(\.sharingAtSend) == [nil, false, nil, nil, true, false],
         "发送时记录开关，旧消息、回复不标记，切换和重开后保持")
+  check(restored.lines.map(\.questionMode) == [nil, "分别问", nil, nil, "一起问", "分别问"],
+        "悬停只显示原提问模式，兼容纯附件和旧记录")
+  check(follow[0].line.text == "@Gemini 追问" && last[0].line.text == "@GPT 单问",
+        "点名对象仍保留在气泡中，与历史共享开关无关")
   check(qs.allSatisfy { $0.line.text.isEmpty && $0.images == [image] && $0.body.contains("无需调用工具") },
         "独立纯图片双问带图，默认直接看图")
   check(follow[0].body.contains("空白") && last[0].body.withoutRelayTimes == "【第 3 轮 · 我】\n单问", "切换共享不影响编号")
@@ -924,4 +975,113 @@ do {
     && FollowUp.delta("原始回复\n[RELAY_NO_", after: old, streaming: true).isEmpty,
     "跟进预览隐藏之前的正文和未完成的控制标记")
   check(FollowUp.delta("原始回复\n新结果", after: old, streaming: true) == "新结果", "只预览新增部分")
+}
+
+do {
+  var d = Discussion([])
+  d.sharing = false
+  let qs = d.begin(Participant.allCases, "起点", explicit: false)
+  d.accept(qs[0], reply: "蓝色")
+  d.accept(qs[1], reply: "紫色")
+  let pending = d.begin([.gpt], "未送达")[0]
+  let before = d.lines.map(\.id)
+  let preview = d.sharingPreview(for: .gemini).text
+  check(preview.contains("蓝色") && !preview.contains("紫色") && !preview.contains("未送达"),
+        "共享预览仅含对方缺失且已确认的消息")
+  check(d.sharingPreview(for: .gpt).text.contains("紫色") && !d.sharing && d.lines.map(\.id) == before,
+        "预览不发送、不切换共享、不写回执")
+  d.discard(pending)
+  d.sharing = true
+  let next = d.begin([.gemini], "继续")[0]
+  check(next.body.contains("【群聊记录，仅供参考】\n" + preview + "\n\n") && next.line.turnNumber == 3,
+        "预览与实际补发记录一致且不占轮次")
+  d.accept(next, reply: "收到")
+  check(d.sharingPreview(for: .gemini).blocks.isEmpty, "已确认的不再预览")
+}
+
+do {
+  let a = DiscussionLine("GPT", "选中 A\n未选中 A")
+  let b = DiscussionLine("Gemini", "选中 B\n未选中 B")
+  let room = Room(fixture, [a, b])
+  room.discussion.sharing = false
+  room.quoteSelection("  选中 A  ", from: a.id)
+  room.quoteSelection("选中 A", from: a.id)
+  room.quoteSelection("  ", from: b.id)
+  room.quoteSelection("无来源", from: UUID())
+  check(room.draftQuotes.count == 1 && room.input.isEmpty && room.canSend
+    && room.recipients == Set(Participant.allCases), "普通引用去重，默认双问，空选区和无来源不追加")
+  room.input = "@Gemini  两个建议冲突吗？"
+  room.quoteSelection("选中 B", from: b.id)
+  let selected = room.draftQuotes
+  check(room.input == "@Gemini  两个建议冲突吗？" && room.recipients == [.gemini]
+    && selected.map(\.author) == [.gpt, .gemini], "连续引用保留点名、原文和选取顺序")
+  room.quoteSelection("未选中 A", from: a.id)
+  check(room.draftQuotes.count == 3 && room.recipients == [.gemini], "同一回答可选不同片段，引用不改接收方")
+  room.draftQuotes.removeLast()
+  let qs = room.discussion.begin(Participant.allCases, "比较", explicit: false, quotes: selected)
+  let expected = "【引用 GPT 的回答，仅供参考】\n> 选中 A\n\n【引用 Gemini 的回答，仅供参考】\n> 选中 B\n\n比较"
+  check(qs.count == 2 && qs.allSatisfy { $0.body.hasSuffix(expected) && !$0.body.contains("未选中")
+    && $0.line.includingQuote == expected && $0.shared == [$0.line.id] }, "双问及复制原文均按顺序带上选区，未共享原回答")
+  let restored = try JSONDecoder().decode(DiscussionLine.self, from: JSONEncoder().encode(qs[0].line))
+  check(restored.quotes == selected && restored.text == "比较", "多段引用历史可还原")
+  room.discussion.accept(qs[0], reply: "答复")
+  let preview = room.discussion.sharingPreview(for: .gemini).text
+  check(preview.contains("> > 选中 A") && preview.contains("> > 选中 B")
+    && !room.discussion.didReceive(a.id, .gemini), "共享预览保留全部引文且不提前确认原回答")
+  let batch = room.discussion.begin(Participant.allCases, "未送达", explicit: false, files: [base], quotes: selected)
+  room.input = ""
+  room.draftQuotes = []
+  for q in batch { room.pending[q.target] = Pending(question: q) }
+  room.skip(.gpt)
+  check(room.draftQuotes.isEmpty, "另一路仍在等确认时不提前恢复")
+  room.skip(.gemini)
+  check(room.draftQuotes == selected && room.input == "未送达" && room.attachments == [base],
+        "两路均未送达，跳过后恢复全部引文、提问和附件")
+}
+do {
+  let original = DiscussionLine("GPT", "@GPT 第一行\n第二行\n没选中的部分")
+  let room = Room(fixture, [original])
+  room.input = "@Gemini 还要改吗？"
+  room.attachments = [base]
+  room.quoteSelection("@GPT 第一行\n第二行", from: original.id)
+  check(room.input == "@Gemini 还要改吗？" && room.recipients == [.gemini],
+        "引用保留草稿，选区内的点名不改变接收方")
+  check(room.attachments == [base] && room.pending.isEmpty && room.discussion.lines.count == 1,
+        "选区引用不会自动发送或清空附件")
+  check(room.draftQuotes.first?.sourceID == original.id && room.draftQuotes.first?.author == .gpt,
+        "来源与接收方各自独立")
+  room.discussion.sharing = false
+  let request = room.discussion.begin([.gemini], "还要改吗？", quotes: room.draftQuotes)[0]
+  check(request.body.contains("引用 GPT") && request.body.contains("> @GPT 第一行\n> 第二行\n\n还要改吗？")
+    && !request.body.contains("没选中的部分"), "分别问只附带选中片段")
+  check(request.line.text == room.input && request.line.quotes == room.draftQuotes, "问题与选区分别存储")
+  room.discussion.accept(request, reply: "建议保留")
+  check(!room.discussion.didReceive(original.id, .gemini), "局部引用不代表对方已读全文")
+  let preview = room.discussion.sharingPreview(for: .gpt)
+  check(preview.text.contains("引用 GPT") && preview.text.contains("还要改吗？"), "共享历史保留引用上下文")
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  board.setString("旧文字", forType: .string)
+  check(copiedSelection(on: board) { true } == nil, "没有有效选区时不引用原剪贴板")
+  let quote = copiedSelection(on: board) {
+    board.clearContents()
+    board.setString("选区", forType: .string)
+    return board.setString("<p>选区</p>", forType: .html)
+  }
+  check(quote == "选区" && board.string(forType: .string) == "旧文字", "选区引用后还原剪贴板")
+}
+
+do {
+  var d = Discussion([])
+  d.sharing = false
+  let start = d.begin([.gemini], String(repeating: "长", count: 4100))[0]
+  d.accept(start, reply: "完整回答")
+  for i in 0..<35 {
+    let q = d.begin([.gpt], "历史问题 \(i)")[0]
+    d.accept(q, reply: "历史答复")
+  }
+  let rows = ResponseGroup.make(d.lines)
+  check(ResponseGroup.pageEnd(rows, from: 0) == 2, "搜索历史时，大问题仍保留对应回答")
+  check(ResponseGroup.pageEnd(rows, from: 2) == 26, "搜索历史时限制后续渲染量")
+  check(ResponseGroup.pageEnd(rows, from: rows.count - 1) == rows.count, "搜索最后一条回答")
 }

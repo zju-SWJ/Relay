@@ -227,8 +227,34 @@ func copyMessageText(_ text: String, to board: NSPasteboard = .general) -> Bool 
   return board.setString(text, forType: .string)
 }
 
+// Textual owns the selection overlay. Find the enclosing message by its
+// bounds at menu time, even when identical passages appear in both columns.
+struct ReplySource: NSViewRepresentable {
+  let id: UUID
+
+  final class Marker: NSView {
+    var sourceID: UUID?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
+  func makeNSView(context: Context) -> Marker { Marker() }
+  func updateNSView(_ view: Marker, context: Context) { view.sourceID = id }
+
+  static func find(in root: NSView, at location: NSPoint) -> UUID? {
+    if let marker = root as? Marker,
+      marker.bounds.contains(marker.convert(location, from: nil)), !marker.isHiddenOrHasHiddenAncestor {
+      return marker.sourceID
+    }
+    for view in root.subviews {
+      if let id = find(in: view, at: location) { return id }
+    }
+    return nil
+  }
+}
+
 struct ResponseBody: View, Equatable {
   let text: String
+  var sourceID: UUID? = nil
   var body: some View {
     let parts = ReplyMarkdown(text).parts
     VStack(alignment: .leading, spacing: 14) {
@@ -251,6 +277,7 @@ struct ResponseBody: View, Equatable {
       .textual.tableStyle(ReplyTable())
       .textual.textSelection(.enabled)
       .frame(maxWidth: .infinity, alignment: .leading)
+      .background { if let sourceID { ReplySource(id: sourceID) } }
       .contextMenu {
         Button("复制回答原文") {
           copyMessageText(text)
