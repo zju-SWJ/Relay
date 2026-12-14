@@ -136,6 +136,28 @@ do {
   check(waitUntil { room.composing && room.searchMatch == nil && room.input == "保留草稿" },
     "退出搜索后回到草稿")
 }
+// A separate Textual selection overlay for a table drops it from a drag
+// between paragraphs. Check the live hit targets without using the clipboard.
+for width in [340.0, 720.0] {
+  let panel = RelayWindow(title: "跨表格选择")
+  let text = "表格上方\n\n| 名称 | 数量 |\n|---|---|\n| 示例 | 12 |\n\n表格下方"
+  let host = NSHostingView(rootView: ResponseBody(text: text).frame(width: width).fixedSize())
+  panel.contentView = host
+  panel.alphaValue = 0
+  panel.setContentSize(host.fittingSize)
+  panel.orderFront(nil)
+  defer { panel.orderOut(nil) }
+  check(waitUntil {
+    panel.setContentSize(host.fittingSize)
+    guard host.bounds.height > 80 else { return false }
+    func hit(_ y: CGFloat) -> NSView? {
+      host.hitTest(host.convert(NSPoint(x: host.bounds.midX, y: y), to: nil))
+    }
+    guard let top = hit(8), String(reflecting: type(of: top)) == "Textual.NSTextInteractionView"
+    else { return false }
+    return hit(host.bounds.midY) === top && hit(host.bounds.maxY - 8) === top
+  }, "表格与前后段落共用同一选区")
+}
 do {
   let room = Room(independent: mockConfig)
   let panel = RelayWindow(title: "选区引用")

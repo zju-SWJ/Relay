@@ -203,21 +203,49 @@ private struct ReplyCell: StructuredText.TableCellStyle {
   }
 }
 
+// Propose the column width without forcing the grid into it. When even its
+// minimum width won't fit, scroll at the grid's natural size.
+private struct ReplyTableLayout: Layout {
+  let width: CGFloat?
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let grid = subviews[0]
+    let size = grid.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    if let width, size.width > width { return grid.sizeThatFits(.unspecified) }
+    return size
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+  }
+}
+
 private struct ReplyTable: StructuredText.TableStyle {
+  @State private var width: CGFloat?
+
   func makeBody(configuration: Configuration) -> some View {
-    Overflow { state in
-      configuration.label
-        .textual.tableOverlay { layout in
-          Canvas { context, _ in
-            for i in layout.rowIndices {
-              let row = layout.rowBounds(i)
-              let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
-              context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
+    // Textual's Overflow isolates selection. Keep cells in the surrounding
+    // paragraph selection so a drag across the table also copies its rows.
+    ScrollView(.horizontal) {
+      ReplyTableLayout(width: width) {
+        configuration.label
+          .textual.tableOverlay { layout in
+            Canvas { context, _ in
+              for i in layout.rowIndices {
+                let row = layout.rowBounds(i)
+                let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
+                context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
+              }
             }
           }
-        }
-        .fixedSize(horizontal: false, vertical: true).frame(idealWidth: state.containerWidth)
-    }.textual.tableCellSpacing(horizontal: 1, vertical: 1).textual.blockSpacing(.fontScaled(top: 1, bottom: 1))
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .defaultScrollAnchor(.center, for: .alignment)
+    .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.width }) { _, new in width = new }
+    .textual.tableCellSpacing(horizontal: 1, vertical: 1)
+    .textual.blockSpacing(.fontScaled(top: 1, bottom: 1))
   }
 }
 
