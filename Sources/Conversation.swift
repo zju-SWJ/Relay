@@ -149,7 +149,7 @@ private struct SharingGlyph: View, Animatable {
 }
 
 private let composerButtonSize: CGFloat = 34
-private let composerHeaderHeight: CGFloat = 28
+private let composerHeaderHeight: CGFloat = 36
 
 private struct ComposerButtonStyle: ButtonStyle {
   var size: CGFloat = composerButtonSize
@@ -1211,7 +1211,7 @@ struct RoomView: View {
     let explicit = room.explicitRecipients
     let active = room.recipients
     let single = explicit.count == 1 ? explicit.first : nil
-    return HStack(spacing: 2) {
+    return HStack(spacing: 4) {
       ForEach(Participant.allCases, id: \.self) { model in
         let targeted = active.isEmpty || active.contains(model)
         let selected = single == model
@@ -1224,10 +1224,10 @@ struct RoomView: View {
           room.toggleRecipient(model)
           editing = true
         } label: {
-          Face(model: model, size: 15)
+          Face(model: model, size: 19)
             .saturation(targeted ? 1 : 0)
             .opacity(targeted ? (active.isEmpty ? 0.55 : 1) : 0.24)
-            .frame(width: 24, height: 24)
+            .frame(width: 30, height: 30)
             .background(
               selected ? Color.primary.opacity(0.085) : Color.clear,
               in: Circle()
@@ -1239,7 +1239,7 @@ struct RoomView: View {
           .help(tip)
       }
     }
-    .padding(2)
+    .padding(3)
     .frame(height: composerHeaderHeight)
     .background(
       Color.primary.opacity(active.isEmpty ? 0.035 : 0.055),
@@ -1315,7 +1315,7 @@ struct RoomView: View {
       ? "一起问。点击切换到分别问，右键可预览共享记录。"
       : "分别问。重新开启共享后，下次提问会补上此前未共享的消息，右键可预览。"
     return Button(action: toggleSharing) {
-      SharingGlyph(progress: on ? 1 : 0, size: 26)
+      SharingGlyph(progress: on ? 1 : 0, size: 32)
         .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
     }.buttonStyle(ComposerButtonStyle(size: composerHeaderHeight)).fixedSize()
       .help(hint).accessibilityLabel("共享对话")
@@ -1330,9 +1330,9 @@ struct RoomView: View {
       }
   }
   private var composerHeader: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 10) {
       recipientPicker
-      Rectangle().fill(Color.primary.opacity(0.11)).frame(width: 1, height: 14)
+      Rectangle().fill(Color.primary.opacity(0.11)).frame(width: 1, height: 18)
       sharingButton
       Spacer(minLength: 0)
     }.padding(.horizontal, 4)
@@ -1397,7 +1397,7 @@ struct RoomView: View {
         }
       }
       if room.loadingFiles > 0 { ProgressView().controlSize(.small) }
-      VStack(alignment: .leading, spacing: 8) {
+      VStack(alignment: .leading, spacing: 10) {
         composerHeader
         VStack(alignment: .leading, spacing: 10) {
           if !room.attachments.isEmpty {
