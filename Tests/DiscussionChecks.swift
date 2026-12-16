@@ -1188,11 +1188,15 @@ do {
   check(ReplyCollapse.make(text: longReply, longHeight: 500, shortHeight: 490) == nil, "两栏接近时不折叠")
   let folded = ReplyCollapse.make(text: longReply, longHeight: 1400, shortHeight: 420)
   check(folded != nil && folded!.hiddenCount >= 3
-    && folded!.head.contains("开头核心结论") && folded!.tail.contains("最后一段核心建议"),
-    "从正中间向外折叠并始终保留开头与结尾")
-  check(!ReplyCollapse.canCollapse("只有一段\n\n和结尾两段"), "少于三块不提供折叠")
+    && folded!.head.contains("开头核心结论") && !folded!.head.contains("最后一段核心建议"),
+    "优先保留前半部分并折叠超出的后半段")
+  let noOrphanHeading = ReplyCollapse.make(text: longReply, longHeight: 1400, shortHeight: 290)
+  check(noOrphanHeading != nil && !noOrphanHeading!.head.contains("## 一、详细推导"),
+    "折叠边界不留下悬空的独立标题")
+  check(!ReplyCollapse.canCollapse("只有一段正文"), "单块内容不提供折叠")
+  check(ReplyCollapse.canCollapse("只有一段\n\n和结尾两段"), "两块及以上支持收起后文")
   check(ReplyCollapse.blocks(longReply, limit: 3) == Array(parts.prefix(3)), "按上限截断切块与完整结果前缀一致")
-  check(ReplyCollapse.canCollapse(longReply), "超过三块可折叠且支持提前终止")
+  check(ReplyCollapse.canCollapse(longReply), "多块正文可折叠且支持提前终止")
   let cachedFirst = ReplyMarkdown.cached(longReply)
   let cachedSecond = ReplyMarkdown.cached(longReply)
   check(cachedFirst.count == cachedSecond.count && cachedFirst.count == ReplyMarkdown(longReply).parts.count,

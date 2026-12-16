@@ -470,8 +470,8 @@ private struct AnswerRow: View {
           HStack(spacing: 8) {
             Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
             HStack(spacing: 5) {
-              Image(systemName: "rectangle.expand.vertical").font(.system(size: 11))
-              Text("已收起 \(c.hiddenCount) 段 · 展开").font(.system(size: 12, weight: .medium))
+              Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium))
+              Text("展开剩余 \(c.hiddenCount) 段").font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10).padding(.vertical, 5)
@@ -482,8 +482,7 @@ private struct AnswerRow: View {
           }
           .padding(.vertical, 4)
           .contentShape(Rectangle())
-        }.buttonStyle(.plain).help("展开中间被收起的内容")
-        ResponseBody(text: c.tail, sourceID: line.id).equatable()
+        }.buttonStyle(.plain).help("展开剩余被收起的内容")
       } else if !line.text.isEmpty {
         ResponseBody(text: line.text, sourceID: line.id).equatable()
       }
@@ -783,7 +782,7 @@ private struct AlignButton: View {
       .background(Color.primary.opacity(0.045), in: Capsule())
       .contentShape(Capsule())
     }.buttonStyle(.plain).fixedSize()
-      .help(expanded ? "按另一栏高度收起中间段落，便于同屏对照首尾" : "展开中间收起的内容")
+      .help(expanded ? "按另一栏高度收起后半部分，便于对齐阅读" : "展开剩余被收起的内容")
   }
 }
 
@@ -824,7 +823,7 @@ private struct PairedReplies<Column: View>: View {
     let selfAlign = canAlign(model)
     let header: (String, () -> Void)? =
       folded != nil ? ("展开全文", { toggle(model) })
-      : (selfAlign ? ("收起中间", { toggle(model) }) : nil)
+      : (selfAlign ? ("收起后文", { toggle(model) }) : nil)
     return AlignControl(
       collapsed: folded, headerAction: header,
       toggle: (folded != nil || selfAlign) ? { toggle(model) } : nil)

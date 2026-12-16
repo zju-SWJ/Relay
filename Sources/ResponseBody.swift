@@ -329,15 +329,27 @@ private struct SelectionSync: ViewModifier {
 }
 
 // Split a Markdown reply into top-level structural blocks (keeping fenced code,
-// display math, tables and contiguous lists intact) and fold outward from the
-// middle so a much taller side-by-side reply approximates the shorter peer.
+// display math, tables and contiguous lists intact) and keep the leading blocks
+// so a much taller side-by-side reply approximates the shorter peer.
 struct CollapsedReply: Equatable {
   let head: String
-  let tail: String
   let hiddenCount: Int
 }
 
 enum ReplyCollapse {
+  private static func isHeading(_ trimmed: Substring) -> Bool {
+    let hashes = trimmed.prefix { $0 == "#" }.count
+    guard (1...6).contains(hashes) else { return false }
+    let rest = trimmed.dropFirst(hashes)
+    return rest.first == " " || rest.first == "\t"
+  }
+
+  private static func isRule(_ trimmed: Substring) -> Bool {
+    let compact = trimmed.filter { $0 != " " && $0 != "\t" }
+    guard compact.count >= 3, let c = compact.first, c == "-" || c == "*" || c == "_" else { return false }
+    return compact.allSatisfy { $0 == c }
+  }
+
   static func blocks(_ input: String, limit: Int? = nil) -> [String] {
     var result = [String]()
     var current = [Substring]()
@@ -354,17 +366,6 @@ enum ReplyCollapse {
       guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
       let count = trimmed.prefix { $0 == first }.count
       return count >= 3 ? (first, count) : nil
-    }
-    func isHeading(_ trimmed: Substring) -> Bool {
-      let hashes = trimmed.prefix { $0 == "#" }.count
-      guard (1...6).contains(hashes) else { return false }
-      let rest = trimmed.dropFirst(hashes)
-      return rest.first == " " || rest.first == "\t"
-    }
-    func isRule(_ trimmed: Substring) -> Bool {
-      let compact = trimmed.filter { $0 != " " && $0 != "\t" }
-      guard compact.count >= 3, let c = compact.first, c == "-" || c == "*" || c == "_" else { return false }
-      return compact.allSatisfy { $0 == c }
     }
 
     var index = input.startIndex
@@ -436,7 +437,7 @@ enum ReplyCollapse {
   }
 
   static func canCollapse(_ input: String) -> Bool {
-    blocks(input, limit: 3).count >= 3
+    blocks(input, limit: 2).count >= 2
   }
 
   private static func weight(_ block: String) -> CGFloat {
@@ -463,53 +464,39 @@ enum ReplyCollapse {
     text: String, longHeight: CGFloat, shortHeight: CGFloat, dividerHeight: CGFloat = 42
   ) -> CollapsedReply? {
     let parts = blocks(text)
-    guard parts.count >= 3, longHeight > shortHeight + dividerHeight else { return nil }
+    guard parts.count >= 2, longHeight > shortHeight + dividerHeight else { return nil }
     let weights = parts.map(weight)
     let totalWeight = weights.reduce(0, +)
     guard totalWeight > 0 else { return nil }
     let heights = weights.map { longHeight * ($0 / totalWeight) }
 
-    // Start from the center block (always preserving at least first and last block)
-    // and expand outward toward whichever remaining side is taller.
-    let mid = parts.count / 2
-    var left = max(1, min(parts.count - 2, mid))
-    var right = left + 1
-    var hiddenHeight = heights[left]
-    var headHeight = heights[0..<left].reduce(0, +)
-    var tailHeight = heights[right...].reduce(0, +)
-
+    // Keep blocks from the beginning until the visible prefix approximates the shorter peer,
+    // folding the remaining trailing blocks.
     let target = max(shortHeight, 120)
-    while left > 1 || right < parts.count - 1 {
-      let current = headHeight + dividerHeight + tailHeight
-      if current <= target { break }
-      let pickLeft: Bool
-      if left <= 1 {
-        pickLeft = false
-      } else if right >= parts.count - 1 {
-        pickLeft = true
-      } else {
-        pickLeft = headHeight >= tailHeight
-      }
-      let nextIdx = pickLeft ? left - 1 : right
-      let nextHeight = current - heights[nextIdx]
-      // Stop if taking one more block makes the column noticeably further from target.
-      if nextHeight < target && (target - nextHeight) > (current - target) {
+    var keep = 1
+    var headHeight = heights[0]
+    while keep < parts.count - 1 {
+      let current = headHeight + dividerHeight
+      if current >= target { break }
+      let nextHeight = current + heights[keep]
+      if nextHeight > target && (nextHeight - target) > (target - current) {
         break
       }
-      hiddenHeight += heights[nextIdx]
-      if pickLeft {
-        left -= 1
-        headHeight -= heights[nextIdx]
-      } else {
-        right += 1
-        tailHeight -= heights[nextIdx]
-      }
+      headHeight += heights[keep]
+      keep += 1
     }
-    guard hiddenHeight > 0, right > left else { return nil }
+    // Avoid leaving a standalone heading or horizontal rule dangling right above the fold.
+    while keep > 1 {
+      let last = parts[keep - 1]
+      let trimmed = last.drop { $0 == " " || $0 == "\t" }
+      guard !last.contains("\n"), isHeading(trimmed) || isRule(trimmed) else { break }
+      keep -= 1
+    }
+    let hiddenCount = parts.count - keep
+    guard hiddenCount > 0 else { return nil }
     return CollapsedReply(
-      head: parts[0..<left].joined(separator: "\n\n"),
-      tail: parts[right...].joined(separator: "\n\n"),
-      hiddenCount: right - left
+      head: parts[0..<keep].joined(separator: "\n\n"),
+      hiddenCount: hiddenCount
     )
   }
 }
