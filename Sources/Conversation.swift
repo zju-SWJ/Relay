@@ -773,9 +773,9 @@ private struct AlignButton: View {
           .font(.system(size: 11))
         Text(title).font(.system(size: 12))
       }
-      .foregroundStyle(expanded ? Color.secondary : Color.accentColor)
+      .foregroundStyle(Color.secondary)
       .padding(.horizontal, 8).padding(.vertical, 3)
-      .background(Color.primary.opacity(expanded ? 0.04 : 0.06), in: Capsule())
+      .background(Color.primary.opacity(0.045), in: Capsule())
       .contentShape(Capsule())
     }.buttonStyle(.plain).fixedSize()
       .help(expanded ? "按另一栏高度收起中间段落，便于同屏对照首尾" : "展开中间收起的内容")
