@@ -1155,3 +1155,40 @@ do {
   check(ResponseGroup.pageEnd(rows, from: 2) == 26, "搜索历史时限制后续渲染量")
   check(ResponseGroup.pageEnd(rows, from: rows.count - 1) == rows.count, "搜索最后一条回答")
 }
+do {
+  let longReply = """
+    开头核心结论：双方已经达成共识。
+
+    ## 一、详细推导
+
+    这里有第一段分析过程。
+
+    ```python
+    def f(x):
+
+        return x + 1
+    ```
+
+    | 指标 | A | B |
+    | --- | --- | --- |
+    | 准确率 | 96% | 84% |
+
+    $$
+    a + b = c
+    $$
+
+    最后一段核心建议：直接执行下一轮最小验证实验。
+    """
+  let parts = ReplyCollapse.blocks(longReply)
+  check(parts.count == 7 && parts[0].contains("开头核心结论") && parts.last?.contains("最后一段核心建议") == true,
+    "按顶层结构切分块且保留代码块、表格和公式完整")
+  check(parts.contains { $0.contains("def f(x):") && $0.contains("return x + 1") }, "带空行的围栏代码块不被切碎")
+  check(parts.contains { $0.contains("| 指标 |") && $0.contains("96%") }, "表格保持为完整块")
+  check(parts.contains { $0.contains("a + b = c") }, "多行块级公式保持为完整块")
+  check(ReplyCollapse.make(text: longReply, longHeight: 500, shortHeight: 490) == nil, "两栏接近时不折叠")
+  let folded = ReplyCollapse.make(text: longReply, longHeight: 1400, shortHeight: 420)
+  check(folded != nil && folded!.hiddenCount >= 3
+    && folded!.head.contains("开头核心结论") && folded!.tail.contains("最后一段核心建议"),
+    "从正中间向外折叠并始终保留开头与结尾")
+  check(!ReplyCollapse.canCollapse("只有一段\n\n和结尾两段"), "少于三块不提供折叠")
+}

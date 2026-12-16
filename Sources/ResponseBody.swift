@@ -311,6 +311,186 @@ private struct SelectionSync: ViewModifier {
   }
 }
 
+// Split a Markdown reply into top-level structural blocks (keeping fenced code,
+// display math, tables and contiguous lists intact) and fold outward from the
+// middle so a much taller side-by-side reply approximates the shorter peer.
+struct CollapsedReply: Equatable {
+  let head: String
+  let tail: String
+  let hiddenCount: Int
+}
+
+enum ReplyCollapse {
+  static func blocks(_ input: String) -> [String] {
+    let lines = input.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    var result = [String]()
+    var current = [String]()
+    var fence: (char: Character, count: Int)? = nil
+    var mathFence: String? = nil
+
+    func flush() {
+      let text = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty { result.append(text) }
+      current.removeAll()
+    }
+    func fencePrefix(_ trimmed: Substring) -> (Character, Int)? {
+      guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+      let count = trimmed.prefix { $0 == first }.count
+      return count >= 3 ? (first, count) : nil
+    }
+    func isHeading(_ trimmed: Substring) -> Bool {
+      let hashes = trimmed.prefix { $0 == "#" }.count
+      guard (1...6).contains(hashes) else { return false }
+      let rest = trimmed.dropFirst(hashes)
+      return rest.first == " " || rest.first == "\t"
+    }
+    func isRule(_ trimmed: Substring) -> Bool {
+      let compact = trimmed.filter { $0 != " " && $0 != "\t" }
+      guard compact.count >= 3, let c = compact.first, c == "-" || c == "*" || c == "_" else { return false }
+      return compact.allSatisfy { $0 == c }
+    }
+
+    for line in lines {
+      let trimmed = line.drop { $0 == " " || $0 == "\t" }
+      let stripped = trimmed.trimmingCharacters(in: .whitespaces)
+      if let open = fence {
+        current.append(line)
+        if let close = fencePrefix(trimmed), close.0 == open.char, close.1 >= open.count,
+          trimmed.dropFirst(close.1).allSatisfy({ $0 == " " || $0 == "\t" })
+        {
+          fence = nil
+          flush()
+        }
+        continue
+      }
+      if let closeToken = mathFence {
+        current.append(line)
+        if stripped == closeToken || stripped.hasSuffix(closeToken) {
+          mathFence = nil
+          flush()
+        }
+        continue
+      }
+      if stripped.isEmpty {
+        flush()
+        continue
+      }
+      if let open = fencePrefix(trimmed) {
+        flush()
+        fence = open
+        current.append(line)
+        continue
+      }
+      if stripped == "$$" || (stripped.hasPrefix("$$") && !stripped.dropFirst(2).contains("$$")) {
+        flush()
+        mathFence = "$$"
+        current.append(line)
+        continue
+      }
+      if stripped == "\\[" || (stripped.hasPrefix("\\[") && !stripped.contains("\\]")) {
+        flush()
+        mathFence = "\\]"
+        current.append(line)
+        continue
+      }
+      if (stripped.hasPrefix("$$") && stripped.hasSuffix("$$") && stripped.count > 4)
+        || (stripped.hasPrefix("\\[") && stripped.hasSuffix("\\]") && stripped.count > 4)
+      {
+        flush()
+        result.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        continue
+      }
+      if !current.isEmpty && (isHeading(trimmed) || isRule(trimmed)) {
+        flush()
+      }
+      current.append(line)
+      if isHeading(trimmed) || isRule(trimmed) {
+        flush()
+      }
+    }
+    flush()
+    return result
+  }
+
+  static func canCollapse(_ input: String) -> Bool {
+    blocks(input).count >= 3
+  }
+
+  private static func weight(_ block: String) -> CGFloat {
+    let lines = block.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    var units: CGFloat = 0.85
+    for line in lines {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") {
+        units += 2.2
+        continue
+      }
+      var chars: CGFloat = 0
+      for scalar in trimmed.unicodeScalars {
+        chars += scalar.isASCII ? 0.55 : 1.0
+      }
+      let visualLines = max(1, ceil(chars / 26))
+      let scale: CGFloat = trimmed.hasPrefix("#") ? 1.4 : 1.0
+      units += visualLines * scale
+    }
+    return units
+  }
+
+  static func make(
+    text: String, longHeight: CGFloat, shortHeight: CGFloat, dividerHeight: CGFloat = 42
+  ) -> CollapsedReply? {
+    let parts = blocks(text)
+    guard parts.count >= 3, longHeight > shortHeight + dividerHeight else { return nil }
+    let weights = parts.map(weight)
+    let totalWeight = weights.reduce(0, +)
+    guard totalWeight > 0 else { return nil }
+    let heights = weights.map { longHeight * ($0 / totalWeight) }
+
+    // Start from the center block (always preserving at least first and last block)
+    // and expand outward toward whichever remaining side is taller.
+    let mid = parts.count / 2
+    var left = max(1, min(parts.count - 2, mid))
+    var right = left + 1
+    var hiddenHeight = heights[left]
+    var headHeight = heights[0..<left].reduce(0, +)
+    var tailHeight = heights[right...].reduce(0, +)
+
+    let target = max(shortHeight, 120)
+    while left > 1 || right < parts.count - 1 {
+      let current = headHeight + dividerHeight + tailHeight
+      if current <= target { break }
+      let pickLeft: Bool
+      if left <= 1 {
+        pickLeft = false
+      } else if right >= parts.count - 1 {
+        pickLeft = true
+      } else {
+        pickLeft = headHeight >= tailHeight
+      }
+      let nextIdx = pickLeft ? left - 1 : right
+      let nextHeight = current - heights[nextIdx]
+      // Stop if taking one more block makes the column noticeably further from target.
+      if nextHeight < target && (target - nextHeight) > (current - target) {
+        break
+      }
+      hiddenHeight += heights[nextIdx]
+      if pickLeft {
+        left -= 1
+        headHeight -= heights[nextIdx]
+      } else {
+        right += 1
+        tailHeight -= heights[nextIdx]
+      }
+    }
+    guard hiddenHeight > 0, right > left else { return nil }
+    return CollapsedReply(
+      head: parts[0..<left].joined(separator: "\n\n"),
+      tail: parts[right...].joined(separator: "\n\n"),
+      hiddenCount: right - left
+    )
+  }
+}
+
 struct ResponseBody: View, Equatable {
   let text: String
   var sourceID: UUID? = nil
