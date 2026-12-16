@@ -1407,10 +1407,10 @@ struct RoomView: View {
         .padding(.horizontal, 6)
         .onSubmit { if !room.mentionKey(36) { room.send() } }
         HStack(spacing: 6) {
+          recipientPicker.padding(.trailing, 2)
           attachButton
           sharingButtons
           Spacer(minLength: 0)
-          recipientPicker
           sendKey
         }
       }
