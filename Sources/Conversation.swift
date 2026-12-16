@@ -189,9 +189,22 @@ struct StreamingBody: View {
   var body: some View {
     let text = slot.preview
     if !text.isEmpty {
-      StreamingText(text: text, width: width)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+      let parts = StreamingMarkdown.split(text)
+      VStack(alignment: .leading, spacing: 14) {
+        ForEach(parts.stable.indices, id: \.self) { i in
+          ResponseBody(text: parts.stable[i], streaming: true).equatable()
+        }
+        if !parts.tail.isEmpty {
+          if parts.openFence || parts.tail.count >= 1500 {
+            StreamingText(text: parts.tail, width: width)
+              .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+          } else {
+            ResponseBody(text: parts.tail, streaming: true, cache: false).equatable()
+          }
+        }
+      }
+      .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
   }
 }
@@ -311,9 +324,22 @@ private struct MessageTime: View {
   }
 }
 
+private struct IsolatedBadge: View {
+  @Environment(\.colorScheme) private var scheme
+  var body: some View {
+    Label("隔离", systemImage: "eye.slash")
+      .font(.system(size: 11, weight: .medium))
+      .foregroundStyle(Color.orange.opacity(scheme == .dark ? 0.92 : 0.85))
+      .padding(.horizontal, 7).padding(.vertical, 2)
+      .background(Color.orange.opacity(scheme == .dark ? 0.14 : 0.09), in: Capsule())
+      .help("该轮以隔离模式发送，未附带双方记录")
+  }
+}
+
 private struct MessageActions: View {
   let line: DiscussionLine
   var separate = false
+  var hideMode = false
   @Environment(\.messageHover) private var hover
   @State private var copied = false
   private var hovered: Bool { hover?.hovered ?? false }
@@ -322,7 +348,7 @@ private struct MessageActions: View {
     HStack(spacing: 7) {
       if separate { Text("隔离").help("发送时未附带群聊记录") }
       if line.speaker == "我" {
-        if let mode = line.questionMode { Text(verbatim: mode) }
+        if !hideMode, let mode = line.questionMode { Text(verbatim: mode) }
         MessageTime(date: line.addedAt)
       }
       if !line.text.isEmpty || !line.quotes.isEmpty {
@@ -393,15 +419,66 @@ private struct BubbleWidth: Layout {
   }
 }
 
+enum QuestionCollapse {
+  static let threshold: CGFloat = 280
+  static let previewHeight: CGFloat = 200
+  static func shouldFold(_ height: CGFloat) -> Bool { height > threshold }
+  static func likelyLong(_ text: String) -> Bool {
+    text.count > 260 || text.lazy.filter { $0 == "\n" }.count >= 8
+  }
+}
+
 private struct QuestionRow: View {
   let room: Room
   let line: DiscussionLine
   let unconfirmed: Bool
   @Environment(\.colorScheme) private var scheme
+  @State private var expanded = false
+  @State private var fullHeight: CGFloat = 0
+
+  private var foldable: Bool {
+    fullHeight > 0 ? QuestionCollapse.shouldFold(fullHeight) : QuestionCollapse.likelyLong(line.text)
+  }
+  private var folded: Bool { foldable && !expanded }
 
   private var questionText: some View {
-    Text(verbatim: line.text).textSelection(.enabled).lineSpacing(4)
-      .fixedSize(horizontal: false, vertical: true)
+    VStack(alignment: .leading, spacing: 0) {
+      Text(verbatim: line.text).textSelection(.enabled).lineSpacing(4)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+        .frame(maxHeight: folded ? QuestionCollapse.previewHeight : nil, alignment: .top)
+        .clipped()
+        .mask {
+          if folded {
+            VStack(spacing: 0) {
+              Color.black
+              LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                .frame(height: 44)
+            }
+          } else {
+            Color.black
+          }
+        }
+      if foldable {
+        Button {
+          expanded.toggle()
+        } label: {
+          HStack(spacing: 4) {
+            Text(expanded ? "收起" : "展开全部")
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+              .font(.system(size: 10, weight: .semibold))
+          }
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(Color.accentColor)
+          .frame(maxWidth: .infinity)
+          .padding(.top, folded ? 4 : 8)
+          .padding(.bottom, 2)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "收起长消息" : "展开全部消息")
+      }
+    }
   }
   var body: some View {
     VStack(alignment: .trailing, spacing: 4) {
@@ -436,54 +513,34 @@ private struct QuestionRow: View {
       }
     }
     // Put the actions inside the existing gap so moving onto Copy keeps the row hovered.
-    .frame(minWidth: line.sharingAtSend == nil ? 84 : 128, alignment: .trailing)
+    .frame(minWidth: line.sharingAtSend == false ? 154 : (line.sharingAtSend == nil ? 84 : 128), alignment: .trailing)
     .padding(.bottom, messageGap)
     .overlay(alignment: .bottomTrailing) {
-      MessageActions(line: line).frame(height: messageGap)
+      HStack(spacing: 8) {
+        MessageActions(line: line, hideMode: line.sharingAtSend == false)
+        if line.sharingAtSend == false { IsolatedBadge() }
+      }.frame(height: messageGap)
     }
     .modifier(MessageHover())
     .padding(.bottom, replyBorderInset)
     .accessibilityHint(Text(verbatim: line.questionMode ?? ""))
     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in questionWidth(in: width) }
     .frame(maxWidth: .infinity, alignment: .trailing)
+    .onChange(of: room.searchMatch == line.id, initial: true) { _, matched in
+      if matched { expanded = true }
+    }
   }
 }
 
 private struct AnswerRow: View {
   let line: DiscussionLine
-  var align: AlignControl? = nil
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if let model = Participant(rawValue: line.speaker) {
-        ReplyHeader(model: model, setting: line.setting, regarding: line.regarding) {
-          if let header = align?.headerAction {
-            AlignButton(title: header.title, expanded: align?.collapsed == nil, action: header.action)
-          }
-        }
+        ReplyHeader(model: model, setting: line.setting, regarding: line.regarding)
       }
-      if let c = align?.collapsed {
-        ResponseBody(text: c.head, sourceID: line.id).equatable()
-        Button {
-          align?.toggle?()
-        } label: {
-          HStack(spacing: 8) {
-            Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
-            HStack(spacing: 5) {
-              Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium))
-              Text("展开剩余 \(c.hiddenCount) 段").font(.system(size: 12, weight: .medium))
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Color.primary.opacity(0.045), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
-            .fixedSize()
-            Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
-          }
-          .padding(.vertical, 4)
-          .contentShape(Rectangle())
-        }.buttonStyle(.plain).help("展开剩余被收起的内容")
-      } else if !line.text.isEmpty {
+      if !line.text.isEmpty {
         ResponseBody(text: line.text, sourceID: line.id).equatable()
       }
       if let files = line.files, !files.isEmpty { AttachmentStrip(files: files, reply: true) }
@@ -611,6 +668,54 @@ struct ResponseGroup: Identifiable {
   }
 }
 
+private struct ReplySurface: ViewModifier {
+  let model: Participant?
+  let receipt: Receipt?
+  @Environment(\.colorScheme) private var scheme
+
+  private var fill: Color {
+    switch model {
+    case .gpt:
+      Color.primary.opacity(scheme == .dark ? 0.048 : 0.030)
+    case .gemini:
+      Color(red: 0.44, green: 0.39, blue: 0.98).opacity(scheme == .dark ? 0.095 : 0.046)
+    case nil:
+      .clear
+    }
+  }
+
+  private var border: Color {
+    guard let receipt else { return .clear }
+    switch model {
+    case .gemini:
+      return Color(red: 0.44, green: 0.39, blue: 0.98).opacity(receipt.delivered ? 0.16 : 0.32)
+    default:
+      return Color.primary.opacity(receipt.delivered ? 0.105 : 0.24)
+    }
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .background {
+        if model != nil {
+          RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(fill)
+            .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
+            .accessibilityHidden(true).allowsHitTesting(false)
+        }
+      }
+      .overlay {
+        if let receipt {
+          RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(border,
+              style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.delivered ? [] : [4, 4]))
+            .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
+            .accessibilityHidden(true).allowsHitTesting(false)
+        }
+      }
+  }
+}
+
 private extension View {
   func searchHighlight(_ selected: Bool) -> some View {
     background {
@@ -620,17 +725,9 @@ private extension View {
     }
   }
 
-  // Draw into the existing gutters. A receipt must never reflow the answer.
-  func replyOutline(_ receipt: Receipt?) -> some View {
-    overlay {
-      if let receipt {
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-          .strokeBorder(Color.primary.opacity(receipt.delivered ? 0.105 : 0.24),
-            style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.delivered ? [] : [4, 4]))
-          .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
-          .accessibilityHidden(true).allowsHitTesting(false)
-      }
-    }
+  // Draw into the existing gutters. Model tint and receipt never reflow the answer.
+  func replySurface(_ model: Participant?, receipt: Receipt?) -> some View {
+    modifier(ReplySurface(model: model, receipt: receipt))
   }
 }
 
@@ -686,7 +783,7 @@ private struct TranscriptViewport: NSViewRepresentable {
 
   func makeNSView(context: Context) -> Viewport { Viewport(content) }
   func updateNSView(_ view: Viewport, context: Context) {
-    if view.host.rootView.sideBySide != content.sideBySide || view.host.rootView.room !== content.room
+    if view.host.rootView.room !== content.room
       || view.host.rootView.composerHeight != content.composerHeight {
       view.host.rootView = content
     }
@@ -700,12 +797,11 @@ private struct TranscriptViewport: NSViewRepresentable {
 private struct RoomTranscript: View {
   let composerHeight: CGFloat
   let room: Room
-  let sideBySide: Bool
   var body: some View {
     // Scroll position and paging change more often than the underlying conversation.
-    TranscriptRows(room: room, sideBySide: sideBySide, composerHeight: composerHeight,
+    TranscriptRows(room: room, composerHeight: composerHeight,
       rows: ResponseGroup.make(room.discussion.lines, pending: room.pending))
-      .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
+      .modifier(ReplyFileLinks(roots: room.independent.roots))
   }
 }
 
@@ -751,128 +847,6 @@ private struct BottomAnchor: NSViewRepresentable {
   }
   func makeNSView(context: Context) -> Anchor { Anchor() }
   func updateNSView(_ view: Anchor, context: Context) { view.enabled = enabled }
-}
-
-// Keep controls close to the answer when the other column is much longer.
-func replyFooterOffset(rowHeight: CGFloat, columnHeight: CGFloat) -> CGFloat {
-  let gap = max(0, rowHeight - columnHeight)
-  return gap <= 112 ? gap : 0
-}
-
-private struct AlignControl {
-  let collapsed: CollapsedReply?
-  let headerAction: (title: String, action: () -> Void)?
-  let toggle: (() -> Void)?
-}
-
-private struct AlignButton: View {
-  let title: String
-  let expanded: Bool
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 4) {
-        Image(systemName: expanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
-          .font(.system(size: 11))
-        Text(title).font(.system(size: 12))
-      }
-      .foregroundStyle(Color.secondary)
-      .padding(.horizontal, 8).padding(.vertical, 3)
-      .background(Color.primary.opacity(0.045), in: Capsule())
-      .contentShape(Capsule())
-    }.buttonStyle(.plain).fixedSize()
-      .help(expanded ? "按另一栏高度收起后半部分，便于对齐阅读" : "展开剩余被收起的内容")
-  }
-}
-
-private struct PairedReplies<Column: View>: View {
-  let group: ResponseGroup
-  let models: [Participant]
-  let searchMatch: UUID?
-  @ViewBuilder let column: (
-    Participant, AlignControl, @escaping (CGFloat) -> Void
-  ) -> Column
-
-  @State private var heights = [Participant: CGFloat]()
-  @State private var collapsed = [Participant: CollapsedReply]()
-
-  private func canAlign(_ model: Participant) -> Bool {
-    guard group.waiting.isEmpty,
-      let mine = group.answer(model), group.answer(model.peer) != nil,
-      let myH = heights[model], let peerH = heights[model.peer],
-      myH - peerH >= 240
-    else { return false }
-    return ReplyCollapse.canCollapse(mine.text)
-  }
-
-  private func toggle(_ model: Participant) {
-    if collapsed[model] != nil {
-      collapsed[model] = nil
-      return
-    }
-    guard let answer = group.answer(model),
-      let myH = heights[model], let peerH = heights[model.peer],
-      let folded = ReplyCollapse.make(text: answer.text, longHeight: myH, shortHeight: peerH)
-    else { return }
-    collapsed[model] = folded
-  }
-
-  private func control(for model: Participant) -> AlignControl {
-    let folded = collapsed[model]
-    let selfAlign = canAlign(model)
-    let header: (String, () -> Void)? =
-      folded != nil ? ("展开全文", { toggle(model) })
-      : (selfAlign ? ("收起后文", { toggle(model) }) : nil)
-    return AlignControl(
-      collapsed: folded, headerAction: header,
-      toggle: (folded != nil || selfAlign) ? { toggle(model) } : nil)
-  }
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 64) {
-      ForEach(models, id: \.self) { model in
-        column(model, control(for: model)) { h in
-          if collapsed[model] == nil, abs((heights[model] ?? 0) - h) > 1 {
-            heights[model] = h
-          }
-        }
-      }
-    }
-    .coordinateSpace(name: group.id)
-    .modifier(TrackReplyStart())
-    .onChange(of: searchMatch) { _, hit in
-      guard let hit else { return }
-      for model in models where group.answer(model)?.id == hit {
-        collapsed[model] = nil
-      }
-    }
-  }
-}
-
-private struct ComparisonColumn<Content: View, Footer: View>: View {
-  let rowID: ResponseGroup.ID
-  let receipt: Receipt?
-  @ViewBuilder let content: Content
-  @ViewBuilder let footer: Footer
-  @State private var footerOffset: CGFloat = 0
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      content
-      footer.offset(y: footerOffset)
-    }
-    .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
-    .onGeometryChange(for: CGFloat.self) { proxy in
-      guard let row = proxy.bounds(of: .named(rowID)) else { return 0 }
-      return replyFooterOffset(rowHeight: row.height, columnHeight: proxy.size.height)
-    } action: { footerOffset = $0 }
-    // Include the shifted footer in the hover area without feeding its offset back into row height.
-    .padding(.bottom, footerOffset)
-    .replyOutline(receipt)
-    .modifier(MessageHover())
-    .padding(.bottom, -footerOffset)
-  }
 }
 
 // Only the answer crossing the top edge can offer a jump. Its content-space
@@ -953,7 +927,6 @@ private struct TranscriptJumpButtons: View {
 
 private struct TranscriptRows: View {
   let room: Room
-  let sideBySide: Bool
   let composerHeight: CGFloat
   let rows: [ResponseGroup]
   @State private var position = ScrollPosition(idType: ResponseGroup.ID.self)
@@ -988,13 +961,11 @@ private struct TranscriptRows: View {
       Color.clear.frame(height: 0)
     }
   }
-  @ViewBuilder private func column(
-    _ model: Participant, group: ResponseGroup, align: AlignControl? = nil
-  ) -> some View {
+  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
-        AnswerRow(line: answer, align: align)
+        AnswerRow(line: answer)
           .searchHighlight(room.searchMatch == answer.id).id(answer.id)
         ForEach(updates) { update in
           if let date = update.addedAt {
@@ -1012,30 +983,16 @@ private struct TranscriptRows: View {
       if let slot = group.waiting[model] { LiveActivity(room: room, model: model, slot: slot) }
     }
   }
-  @ViewBuilder private func reply(
-    _ model: Participant, in group: ResponseGroup, paired: Bool, align: AlignControl? = nil,
-    onHeight: ((CGFloat) -> Void)? = nil
-  ) -> some View {
+  @ViewBuilder private func reply(_ model: Participant, in group: ResponseGroup) -> some View {
     let answer = group.answer(model)
     let latest = group.additions[model]?.last
     // The outline and mascot always describe the same delivery, including follow-ups.
     let receipt = (latest ?? answer).flatMap { room.receipt(for: $0) }
-    if paired {
-      ComparisonColumn(rowID: group.id, receipt: receipt) {
-        column(model, group: group, align: align)
-          .onGeometryChange(for: CGFloat.self, of: \.size.height) { _, h in onHeight?(h) }
-      } footer: {
-        if let answer {
-          footer(answer, latest: latest, receipt: receipt, separate: group.separate)
-        }
-      }
-    } else {
-      VStack(alignment: .leading, spacing: 10) {
-        column(model, group: group)
-        footer(answer, latest: latest, receipt: receipt, separate: group.separate)
-      }.replyOutline(receipt)
-        .modifier(MessageHover()).modifier(TrackReplyStart())
-    }
+    VStack(alignment: .leading, spacing: 10) {
+      column(model, group: group)
+      footer(answer, latest: latest, receipt: receipt, separate: group.separate)
+    }.replySurface(model, receipt: receipt)
+      .modifier(MessageHover()).modifier(TrackReplyStart())
   }
   @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
     let models = group.models
@@ -1044,15 +1001,12 @@ private struct TranscriptRows: View {
       VStack(alignment: .leading, spacing: 10) {
         AnswerRow(line: line).searchHighlight(room.searchMatch == line.id)
         footer(line, receipt: receipt)
-      }.replyOutline(receipt).modifier(MessageHover()).modifier(TrackReplyStart())
-    } else if sideBySide && models.count == 2 {
-      PairedReplies(group: group, models: models, searchMatch: room.searchMatch) { model, align, onHeight in
-        reply(model, in: group, paired: true, align: align, onHeight: onHeight)
-      }
+      }.replySurface(Participant(rawValue: line.speaker), receipt: receipt)
+        .modifier(MessageHover()).modifier(TrackReplyStart())
     } else {
       VStack(alignment: .leading, spacing: 41) {
         ForEach(models, id: \.self) { model in
-          reply(model, in: group, paired: false)
+          reply(model, in: group)
         }
       }
     }
@@ -1087,7 +1041,7 @@ private struct TranscriptRows: View {
 
   @ViewBuilder private func rowView(_ group: ResponseGroup) -> some View {
     if case .message = group.id, let line = group.first, line.speaker == "我" {
-      let unconfirmed = room.discussion.unconfirmed.contains(line.id) && !room.sending
+      let unconfirmed = room.discussion.unconfirmed.contains(line.id)
         && !room.pending.values.contains { $0.question.line.id == line.id && $0.paused == nil }
       QuestionRow(room: room, line: line, unconfirmed: unconfirmed)
     } else {
@@ -1325,11 +1279,13 @@ private struct RoomComposer: View {
   @Bindable var room: Room
   let onHeight: (CGFloat) -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var scheme
   @State private var dropping = false
   @State private var previewing = false
   @State private var opening = true
   @FocusState private var editing: Bool
   private var paper: Color { Color(nsColor: .textBackgroundColor) }
+  private var isolated: Bool { !room.discussion.sharing }
 
   @ViewBuilder private var statusBar: some View {
     if room.incompleteAddress && room.suggestion == nil {
@@ -1341,6 +1297,27 @@ private struct RoomComposer: View {
         room.pending.count == 1 && room.explicitRecipients.isEmpty
           ? "还有一位正在回复，可以先 @ 另一位。" : "请等本轮回复后再发送。"
       ).font(.callout).foregroundStyle(.secondary)
+    } else if !room.interruptedTargets.isEmpty {
+      HStack(spacing: 8) {
+        Text(room.notice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        if room.interruptedTargets.count == 1, let target = room.interruptedTargets.first {
+          Button("重发给 \(target.rawValue)") { room.resendInterrupted([target]) }
+            .buttonStyle(.link).font(.callout)
+        } else {
+          Button("重发给双方") { room.resendInterrupted() }
+            .buttonStyle(.link).font(.callout)
+          ForEach(room.interruptedTargets, id: \.self) { target in
+            Button("仅 \(target.rawValue)") { room.resendInterrupted([target]) }
+              .buttonStyle(.link).font(.callout)
+          }
+        }
+        Button {
+          room.dismissInterrupted()
+        } label: {
+          Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
+      }
     } else if !room.notice.isEmpty {
       Text(room.notice).font(.callout).foregroundStyle(.secondary)
     }
@@ -1419,7 +1396,9 @@ private struct RoomComposer: View {
     } label: {
       Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
         .foregroundStyle(paper).frame(width: composerButtonSize, height: composerButtonSize)
-        .background((enabled ? Color.accentColor : Color.primary.opacity(0.3)), in: Circle())
+        .background(
+          (enabled ? (isolated ? Color.orange : Color.accentColor) : Color.primary.opacity(0.3)),
+          in: Circle())
         .contentShape(Circle())
     }.buttonStyle(.plain).disabled(!enabled).accessibilityLabel(title).help(title)
   }
@@ -1513,7 +1492,7 @@ private struct RoomComposer: View {
     .popover(isPresented: $previewing, arrowEdge: .bottom) {
       SharingPreview(discussion: room.discussion,
         target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
-        .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
+        .modifier(ReplyFileLinks(roots: room.independent.roots))
     }
     .contextMenu {
       Button("共享预览…") { previewing = true }
@@ -1596,14 +1575,22 @@ private struct RoomComposer: View {
           TextField(
             room.pending.count == 2
               ? "可以先写下一句，不会自动发送"
-              : "输入问题，或用 @ 点名",
+              : (isolated ? "隔离模式 · 提问不共享双方记录，或用 @ 点名" : "输入问题，或用 @ 点名"),
             text: $room.input, axis: .vertical
           )
           .font(.system(size: 15)).lineLimit(2...7).textFieldStyle(.plain).focused($editing)
           .padding(.horizontal, 6)
           .onSubmit { if !room.mentionKey(36) { room.send() } }
-          HStack(spacing: 6) {
+          HStack(spacing: 8) {
             attachButton
+            if isolated {
+              Label("隔离中 · 互不共享记录", systemImage: "eye.slash")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.orange.opacity(scheme == .dark ? 0.92 : 0.85))
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Color.orange.opacity(scheme == .dark ? 0.14 : 0.09), in: Capsule())
+                .transition(.opacity)
+            }
             Spacer(minLength: 0)
             sendKey
           }
@@ -1612,10 +1599,27 @@ private struct RoomComposer: View {
         .background {
           let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
           shape.fill(paper)
-            .shadow(color: .black.opacity(0.065), radius: 14, y: 2)
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.10)))
+            .overlay {
+              if isolated {
+                shape.fill(Color.orange.opacity(scheme == .dark ? 0.065 : 0.032))
+              }
+            }
+            .shadow(
+              color: isolated
+                ? Color.orange.opacity(scheme == .dark ? 0.16 : 0.12)
+                : .black.opacity(0.065),
+              radius: 14, y: 2)
+            .overlay(
+              shape.strokeBorder(
+                isolated
+                  ? Color.orange.opacity(scheme == .dark ? 0.68 : 0.60)
+                  : Color.primary.opacity(0.10),
+                lineWidth: isolated ? 1.75 : 1
+              )
+            )
             .onTapGesture { editing = true }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isolated)
       }
       .overlay(alignment: .topLeading) { candidates }
     }
@@ -1675,7 +1679,6 @@ private struct RoomComposer: View {
 
 struct RoomView: View {
   let room: Room
-  let sideBySide: Bool
   let resizing: Bool
   @State private var composerHeight: CGFloat = 0
   private var paper: Color { Color(nsColor: .textBackgroundColor) }
@@ -1688,20 +1691,7 @@ struct RoomView: View {
           .foregroundStyle(.tertiary)
         Face(model: .gemini, size: 34)
       }.padding(.bottom, 5)
-      if room.pair != nil {
-        Text("接着两边的对话聊").font(.system(size: 23, weight: .semibold))
-        VStack(spacing: 7) {
-          Text(room.discussion.sharing
-            ? "两边各自保留原对话。问其中一方时，会带上另一方在这里的新回复。"
-            : "两边各自保留原对话。共享已关闭，新的问答不会互传。")
-          if room.discussion.sharing {
-            Text("要分享旧消息，回到原对话按 \(shortcut.title)，选好后点「添加到群聊」。")
-          }
-        }.font(.system(size: 14)).multilineTextAlignment(.center).lineSpacing(4)
-          .foregroundStyle(.secondary).padding(.horizontal, 24)
-      } else {
-        Text("从一个问题开始").font(.system(size: 23, weight: .semibold))
-      }
+      Text("从一个问题开始").font(.system(size: 23, weight: .semibold))
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
@@ -1711,7 +1701,7 @@ struct RoomView: View {
         empty.padding(.bottom, composerHeight)
       } else {
         TranscriptViewport(resizing: resizing,
-          content: RoomTranscript(composerHeight: composerHeight, room: room, sideBySide: sideBySide))
+          content: RoomTranscript(composerHeight: composerHeight, room: room))
       }
       RoomComposer(room: room) { height in
         if abs(composerHeight - height) > 0.5 { composerHeight = height }

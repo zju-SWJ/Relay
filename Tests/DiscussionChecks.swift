@@ -20,7 +20,13 @@ check(try CodexReader().models().first?.id == "gpt-test", "首次启动无需配
 check(try geminiOptions().first?.id == "gemini-test", "首次启动无需配对即可读取 Gemini 模型")
 try prepareStorage()
 check(try FileManager.default.attributesOfItem(atPath: base.path)[.posixPermissions] as? Int == 0o700, "重复启动保留私有目录")
-let fixture = Pair(thread: "test", conversation: "test", codexName: "A", agName: "B")
+let testOption = ModelOption(id: "test", name: "Test", effort: "")
+let testConfig = IndependentConfig(directory: base, gpt: testOption, gemini: testOption)
+func makeRoom(_ lines: [DiscussionLine] = []) -> Room {
+  let room = Room(independent: testConfig)
+  room.discussion = Discussion(lines)
+  return room
+}
 let long = String(repeating: "数据\n", count: 3300) + "最终结果为测量值"
 var testRoom = Discussion([DiscussionLine("我", "开始问题"), DiscussionLine("GPT", long)])
 let first = testRoom.begin(Participant.allCases, "讨论证据")
@@ -40,86 +46,7 @@ check(
     && next[1].prompt.contains("A补充样本量"), "慢回复不能漏掉期间的追问")
 check(!next[1].prompt.contains("最终结果") && !next[1].prompt.contains("B慢回复"), "不嵌套历史")
 check(next[0].prompt.contains("请只发表看法"), "留空仅讨论")
-let me: JSON = ["type": "userMessage", "content": [["text": first[0].prompt]]]
-let progress: JSON = ["type": "agentMessage", "phase": "commentary", "text": "工作中"]
-let complete: JSON = ["type": "agentMessage", "phase": "final_answer", "text": "终稿"]
-let done: JSON = ["status": "completed", "items": [me, progress, complete]]
-check(try codexReply([done], question: first[0]) == "终稿", "只返回最终回答")
-do {
-  let root = base.appendingPathComponent("native-test")
-  let id = UUID().uuidString.lowercased()
-  let url = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
-  try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-  let prompt = first[1].prompt
-  let text = String(repeating: "长回复\n", count: 2000) + "完整结尾"
-  let user: JSON = ["type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 2,
-    "status": "DONE", "content": "<USER_REQUEST>\n\(prompt)\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"]
-  let reply: JSON = ["type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3,
-    "status": "DONE", "content": text, "thinking": "不可转发"]
-  func writeTranscript(_ rows: [JSON], prefix: Data = Data(), partial: Bool = false) throws {
-    var data = prefix
-    for row in rows {
-      data.append(try JSONSerialization.data(withJSONObject: row))
-      data.append(10)
-    }
-    if partial { data.append(123) }
-    try data.write(to: url)
-  }
-  func readNative(_ body: String = prompt) -> NativeGemini? {
-    NativeGemini.read(id, prompt: body, root: root)
-  }
-  let path = root.appendingPathComponent("conversation_summaries.db").path
-  check(readNative() == nil && !FileManager.default.fileExists(atPath: path), "缺少摘要时不创建数据库")
-  var db: OpaquePointer?
-  check(sqlite3_open(path, &db) == SQLITE_OK, "临时客户端记录")
-  defer { sqlite3_close(db) }
-  func execute(_ sql: String) {
-    precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
-  }
-  execute("""
-    CREATE TABLE conversation_summaries (conversation_id, status, last_user_input_step_index,
-      step_count, not_fully_idle, killed);
-    INSERT INTO conversation_summaries VALUES ('\(id)', 'CASCADE_RUN_STATUS_IDLE', 2, 4, 0, 0);
-    """)
-  check(readNative() == nil, "没有完整日志时使用客户端")
-  var prefix = Data(repeating: 65, count: 2100000)
-  prefix.append(10)
-  try writeTranscript([user, reply], prefix: prefix)
-  check(readNative() == .answer(text), "长历史只取本轮完整原文，不附带思考内容")
-  check(readNative(prompt + "改动") == .edited, "同标记但原文不同禁止退回窗口误收")
-  check(NativeGemini.read(UUID().uuidString.lowercased(), prompt: prompt, root: root) == nil, "不同会话不混用")
-  try writeTranscript([user, reply], partial: true)
-  check(readNative() == nil, "写到一半不能当作完成")
-  for change: JSON in [["truncated_fields": ["content"]], ["status": "ERROR"], ["type": "GENERIC"],
-    ["source": "SYSTEM"], ["step_index": 4], ["media": ["image"]], ["tool_calls": [["name": "ask_question"]]]] {
-    try writeTranscript([user, reply.merging(change) { _, new in new }])
-    check(readNative() == nil, "仅接受已完成且无工具调用的纯正文")
-  }
-  try writeTranscript([user, user.merging(["content":"新的输入"]) { _, new in new }, reply])
-  check(readNative() == nil, "原窗口追加输入后不能串回群聊")
-  try writeTranscript([user, reply])
-  execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING'")
-  check(readNative() == .working(.writing), "运行中的正文只显示状态")
-  for (tool, phase) in [("ask_question", ActivityPhase.asking), ("run_command", .running), ("read_file", .reading)] {
-    var call = reply
-    call["tool_calls"] = [["name": tool]]
-    try writeTranscript([user, call])
-    check(readNative() == .working(phase), "工具活动限当前问题")
-  }
-  execute("UPDATE conversation_summaries SET killed=1")
-  check(readNative() == nil, "已停止的任务不再跟踪")
-}
-check(try codexReply([done], question: second) == nil, "不接旧回复")
-for status in ["inProgress", "interrupted", "completed"] {
-  check(
-    try codexReply([["status": status, "items": [me, progress]]], question: first[0]) == nil,
-    "不能收进度")
-}
-do {
-  _ = try codexReply([["status": "completed", "items": [me, me, complete]]], question: first[0])
-  fatalError("steer")
-} catch { count += 1 }
-let ui = Room(fixture, [])
+let ui = makeRoom()
 check(!ui.canSend, "空白不能发")
 ui.input = "没有点名"
 check(ui.canSend && ui.recipients == Set(Participant.allCases), "默认双问")
@@ -139,12 +66,12 @@ ui.pending[.gemini] = Pending(question: first[1])
 check(!ui.canSend, "两位点名，不可偷偷只发一个")
 ui.input = "@GPT 追问"
 check(ui.canSend && ui.recipients == [.gpt], "另一位仍可问")
-let withHistory = Room(fixture, [DiscussionLine("GPT", "上文")])
+let withHistory = makeRoom([DiscussionLine("GPT", "上文")])
 check(!withHistory.canSend, "有内容但没点名")
 withHistory.input = "@Gemini "
 check(withHistory.canSend, "只点名允许接话")
 do {
-  let picker = Room(fixture, [])
+  let picker = makeRoom()
   picker.setRecipient(.gpt)
   check(picker.input == "@GPT " && picker.explicitRecipients == [.gpt] && picker.focusDraft, "空草稿选择 GPT 预填点名")
   picker.setRecipient(.gpt)
@@ -166,28 +93,13 @@ do {
   picker.setRecipient(.gemini)
   check(picker.input == "@Gemini " && picker.suggestion == nil && picker.recipients == [.gemini], "候选中点击目标直接补全")
 }
-let stamp = ui.pending[.gemini]?.token
-ui.pauseReading(.gemini)
-check(ui.pending[.gemini]?.token != stamp && ui.pending[.gemini]?.paused != nil, "旧轮询失效")
 ui.skip(.gemini)
 check(ui.input == "@GPT 追问" && ui.pending.isEmpty, "保留未发内容")
 let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
   "Discussion.swift"
 ).standardizedFileURL
-let msg = Message("GPT", "[链接](https://example.org) [文档](\(url.path)#L1)")
-check(msg.files.count == 1, "网络链接不另附")
-var choices = FileChoice()
-choices.update(msg.files, previously: [])
-check(choices.checked == [url], "自动选中本机链接")
-check(Draft(text: msg.hint, files: choices.checked).body == msg.hint, "不在末尾重复路径")
-choices.toggle(url, on: false)
-choices.update(msg.files, previously: [url])
-check(choices.checked.isEmpty, "手动取消后不覆盖")
-choices.update([], previously: [url])
-choices.update(msg.files, previously: [])
-check(choices.checked == [url], "再次勾选消息同步选择链接")
-choices.update([], previously: [url])
-check(choices.checked.isEmpty, "取消消息取消附件")
+check(linkedFiles("[链接](https://example.org) [文档](\(url.path)#L1)") == [url], "网络链接不另附")
+check(extraPaths([url], in: "[文档](\(url.path)#L1)").isEmpty, "不在末尾重复路径")
 var pairRoom = Discussion([])
 let shared = pairRoom.begin([.gpt, .gemini], "观点")
 check(shared.allSatisfy { $0.prompt.contains("同时问了双方") && $0.prompt.hasSuffix("观点") }, "同题说明")
@@ -367,9 +279,9 @@ separate.accept(g1, reply: "好了")
 let m1 = separate.begin([.gemini], "接着说")[0]
 check(m1.body.contains("这是我和 GPT、Gemini 的群聊") && m1.body.contains("好了"), "首次参与按模型判断")
 check(!solo.body.contains("这是我和") && solo.body.contains("仅供参考"), "后续有新消息只加引用")
-let failure = Room(fixture, [])
+let failure = makeRoom()
 let failed = failure.discussion.begin([.gemini], "未送达的私有提问")[0]
-failure.pending[.gemini] = Pending(question: failed, paused: "未粘贴")
+failure.pending[.gemini] = Pending(question: failed, paused: "未发送")
 failure.input = "@GPT "
 check(!failure.canSend, "不能对未送达的问题空白接话")
 failure.input = "另一件事"
@@ -380,7 +292,7 @@ failure.skip(.gemini)
 check(
   failure.input == "另一件事" && failure.discussion.lines.first?.text.contains(failed.text) == true,
   "保留新输入与失败问题")
-let restore = Room(fixture, [])
+let restore = makeRoom()
 let notSent = restore.discussion.begin([.gpt], "退回输入框")[0]
 restore.pending[.gpt] = Pending(question: notSent, paused: "不可用")
 restore.skip(.gpt)
@@ -392,35 +304,13 @@ var mixed = Discussion([])
 let both = mixed.begin([.gpt, .gemini], "首次双问")
 mixed.confirm(both[1])
 check(mixed.hasContext && mixed.begin([.gpt], "继续")[0].prompt.contains("首次双问"), "双问确认一端后保留")
-let sent = Room(fixture, [])
+let sent = makeRoom()
 let delivered = sent.discussion.begin([.gemini], "已发送")[0]
 sent.discussion.confirm(delivered)
 sent.pending[.gemini] = Pending(question: delivered, paused: "暂停接收")
 sent.skip(.gemini)
 check(sent.input.isEmpty && sent.discussion.hasContext, "略过回复不删除已发消息")
-check(!matchesCopy("无关私人记录 123", ["实验结果", "1", "已完成"]), "单字巧合不可串入讨论")
-check(matchesCopy("好的", ["好的", "17m ago"]), "短回复精确匹配")
-check(matchesCopy("**先做实验**，之后复核结果", ["先做实验", "之后复核结果"]), "富文本核对")
-check(
-  isAttachmentLabel("Remove image") && isAttachmentLabel("移除附件") && !isAttachmentLabel("Add file"),
-  "辨别已有附件")
 let isolated = NSPasteboard.withUniqueName()
-isolated.clearContents()
-isolated.setString("原文字", forType: .string)
-func temporaryItem() -> NSPasteboardItem {
-  let i = NSPasteboardItem()
-  i.setString("中转", forType: .string)
-  return i
-}
-try withPaste(temporaryItem(), on: isolated) {
-  check(isolated.string(forType: .string) == "中转", "中转剪贴板")
-}
-check(isolated.string(forType: .string) == "原文字", "恢复剪贴板")
-try withPaste(temporaryItem(), on: isolated) {
-  isolated.clearContents()
-  isolated.setString("新复制", forType: .string)
-}
-check(isolated.string(forType: .string) == "新复制", "保留新复制")
 let messageSource = "**保留原文**\n第二行"
 check(copyMessageText(messageSource, to: isolated) && isolated.string(forType: .string) == messageSource,
       "复制消息保留原始格式和换行，不附加时间")
@@ -438,13 +328,6 @@ for i in 0...1 {
     completeGroup.answer(.gpt)?.speaker == "GPT"
       && completeGroup.answer(.gemini)?.speaker == "Gemini", "双答不换边")
 }
-check(
-  codexSetting(["model": "gpt-6.3-astra", "reasoningEffort": "high"]) == "6.3 Astra · High",
-  "显示 Codex 配置")
-check(codexSetting(["model": "gpt-6.3-astra"]) == "6.3 Astra", "不推测档位")
-check(agSetting("Select model, current: Gemini 4 Neon High") == "4 Neon · High", "Gemini 原生档位")
-check(agSetting("Select model, current: Gemini 4 Neon (XHigh)") == "4 Neon · XHigh", "Gemini 独立档位")
-check(agSetting("Gemini 4 Neon High") == nil, "忽略普通对话里的模型名")
 do {
   let panel = RelayWindow(title: "Relay", resizable: true)
   panel.styleMask.insert(.fullSizeContentView)
@@ -474,7 +357,7 @@ do {
   let short = ResponseGroup.make((0..<1200).map { DiscussionLine("我", String($0)) })
   check(ResponseGroup.pageStart(short, before: short.count) == 1176, "短消息分页有界")
   check(ResponseGroup.pageStart([], before: 0) == 0, "空消息分页")
-  let room = Room(fixture, [])
+  let room = makeRoom()
   room.pending[.gpt] = Pending(question: current[0])
   let slot = room.pending[.gpt]!
   final class Flag: @unchecked Sendable { var value = false }
@@ -521,11 +404,6 @@ check(DraftQuoteLayout.cardWidth(in: 0, count: 0) == 0, "清空引用时不计�
 check(questionWidth(in: 480) == 280, "窄窗提问保留约三成留白")
 check(questionWidth(in: 1400) == 640, "宽窗提问限制行长")
 check(questionWidth(in: 0) == 0, "初始测量不产生负宽度")
-check(replyFooterOffset(rowHeight: 1600, columnHeight: 1600) == 0, "等高回答不移动底栏")
-check(replyFooterOffset(rowHeight: 1600, columnHeight: 1520) == 80, "小幅高差只对齐底部操作")
-check(replyFooterOffset(rowHeight: 1600, columnHeight: 1488) == 112, "对齐间距上限")
-check(replyFooterOffset(rowHeight: 1600, columnHeight: 1487) == 0, "超出间距上限时底栏紧跟回答")
-check(replyFooterOffset(rowHeight: 1600, columnHeight: 240) == 0, "短回答的底栏留在正文下方")
 func transcriptEnd(_ offset: CGFloat, inset: CGFloat) -> Bool {
   ScrollGeometry(contentOffset: CGPoint(x: 0, y: offset), contentSize: CGSize(width: 480, height: 900),
     contentInsets: EdgeInsets(top: 0, leading: 0, bottom: inset, trailing: 0),
@@ -561,7 +439,6 @@ check(ReplyStart.canJump(height: 800, visibleTop: 320), "阅读中段时可跳�
 check(!ReplyStart.canJump(height: 800, visibleTop: 780), "只剩底栏时不跳到上一条回答")
 let notebook = NSSize(width: 1470, height: 923)
 check(ReadingWindow.discussion.initialSize(notebook) == notebook, "笔记本完整可用区域")
-check(ReadingWindow.picker.initialSize(notebook).height > 800, "摘录窗口高度")
 check(ReadingWindow.discussion.initialSize(.init(width: 2560, height: 1400)).width == 2304, "外接屏比例")
 check(both[0].line.doubleQuestion && !follow.line.doubleQuestion, "记录单问与双问")
 
@@ -584,8 +461,8 @@ let standalone = Room(
   independent: IndependentConfig(
     directory: url.deletingLastPathComponent(), gpt: cliGPT[0], gemini: cliGemini[1]))
 check(
-  standalone.pair == nil && standalone.sessions.isEmpty && standalone.discussion.lines.isEmpty,
-  "独立会话不读配对")
+  standalone.sessions.isEmpty && standalone.discussion.lines.isEmpty,
+  "新建群聊初始状态干净")
 standalone.input = "普通文字"
 check(standalone.canSend && standalone.recipients.count == 2, "群聊默认发给两位")
 let testID = UUID().uuidString.lowercased()
@@ -624,7 +501,7 @@ signatureTest.accept(named[0], reply: "第一位", setting: cliGPT[0].detail)
 signatureTest.accept(named[1], reply: "第二位", setting: cliGemini[1].detail)
 check(
   signatureTest.lines.map(\.setting) == [nil, "6.3 Astra · High", "4 Neon · XHigh"], "配置只在回答署名显示")
-let autocomplete = Room(fixture, [])
+let autocomplete = makeRoom()
 autocomplete.input = "@"
 check(autocomplete.suggestion?.options == Participant.allCases && !autocomplete.canSend, "打 @ 弹出两位")
 check(!autocomplete.mentionKey(36, marked: true) && autocomplete.input == "@", "拼音选字不会点名")
@@ -651,7 +528,6 @@ autocomplete.pending[.gpt] = Pending(question: first[0])
 check(!autocomplete.canSend, "默认双问不自动跳过正在回答的一位")
 autocomplete.input = "@Gemini 请先回答"
 check(autocomplete.canSend, "可直接问空闲的一位")
-check(GroupRecord(autocomplete) == nil, "原对话配对不落正文")
 let groupFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 let tmpStorage = GroupStorage(folder: groupFolder)
 defer { try? FileManager.default.removeItem(at: groupFolder) }
@@ -661,12 +537,12 @@ standalone.discussion.accept(batch[0], reply: "已经查证")
 standalone.sessions[.gpt] = testID
 standalone.pending[.gemini] = Pending(question: batch[1])
 standalone.input = "@GPT 请给出出处"
-let saved = GroupRecord(standalone)!
+let saved = GroupRecord(standalone)
 try tmpStorage.save(saved)
 let restored = try tmpStorage.read(saved.id).restored()
 check(
   restored.id == standalone.id && restored.sessions == standalone.sessions
-    && restored.independent?.gemini == cliGemini[1], "还原项目会话和档位")
+    && restored.independent.gemini == cliGemini[1], "还原项目会话和档位")
 check(
   restored.pending.isEmpty && restored.jobs.isEmpty && restored.notice.contains("Gemini"), "中断状态不重发"
 )
@@ -693,9 +569,9 @@ let back = try JSONDecoder().decode(IndependentConfig.self, from: JSONEncoder().
 check(
   back.directoryArgs == multi.directoryArgs && back.directory == multi.directory
     && IndependentConfig.label([back.directory] + (back.additional ?? [])).hasSuffix("+2"), "恢复全组目录")
-check(standalone.independent?.directoryArgs.isEmpty == true, "单目录群聊不带上次额外目录")
+check(standalone.independent.directoryArgs.isEmpty, "单目录群聊不带上次额外目录")
 
-let receipts = Room(fixture, [])
+let receipts = makeRoom()
 let race = receipts.discussion.begin(Participant.allCases, "先各自判断")
 receipts.discussion.accept(race[0], reply: "先完成")
 let quick = receipts.discussion.lines.last!
@@ -809,12 +685,6 @@ do {
         "压缩阈值和原始窗口容量分别保存")
 }
 check(RunReport.time(130) == "2 分 10 秒", "分钟计时")
-let activeNative: JSON = ["status":"inProgress", "items":[me, ["type":"fileChange"]]]
-var nativeStatus: ActivityPhase?
-_ = try codexReply([activeNative], question: second, activity: { nativeStatus = $0 })
-check(nativeStatus == nil, "配对对话不读其他问题的进度")
-_ = try codexReply([activeNative], question: first[0], activity: { nativeStatus = $0 })
-check(nativeStatus == .editing, "匹配到原生问题才报告阶段")
 
 // Every send gets one durable number. Retracting an earlier unconfirmed send cannot
 // renumber a turn the other model has already seen.
@@ -1072,7 +942,7 @@ do {
 do {
   let a = DiscussionLine("GPT", "选中 A\n未选中 A")
   let b = DiscussionLine("Gemini", "选中 B\n未选中 B")
-  let room = Room(fixture, [a, b])
+  let room = makeRoom([a, b])
   room.discussion.sharing = false
   room.quoteSelection("  选中 A  ", from: a.id)
   room.quoteSelection("选中 A", from: a.id)
@@ -1110,7 +980,7 @@ do {
 }
 do {
   let original = DiscussionLine("GPT", "@GPT 第一行\n第二行\n没选中的部分")
-  let room = Room(fixture, [original])
+  let room = makeRoom([original])
   room.input = "@Gemini 还要改吗？"
   room.attachments = [base]
   room.quoteSelection("@GPT 第一行\n第二行", from: original.id)
@@ -1179,24 +1049,20 @@ do {
 
     最后一段核心建议：直接执行下一轮最小验证实验。
     """
-  let parts = ReplyCollapse.blocks(longReply)
-  check(parts.count == 7 && parts[0].contains("开头核心结论") && parts.last?.contains("最后一段核心建议") == true,
-    "按顶层结构切分块且保留代码块、表格和公式完整")
-  check(parts.contains { $0.contains("def f(x):") && $0.contains("return x + 1") }, "带空行的围栏代码块不被切碎")
-  check(parts.contains { $0.contains("| 指标 |") && $0.contains("96%") }, "表格保持为完整块")
-  check(parts.contains { $0.contains("a + b = c") }, "多行块级公式保持为完整块")
-  check(ReplyCollapse.make(text: longReply, longHeight: 500, shortHeight: 490) == nil, "两栏接近时不折叠")
-  let folded = ReplyCollapse.make(text: longReply, longHeight: 1400, shortHeight: 420)
-  check(folded != nil && folded!.hiddenCount >= 3
-    && folded!.head.contains("开头核心结论") && !folded!.head.contains("最后一段核心建议"),
-    "优先保留前半部分并折叠超出的后半段")
-  let noOrphanHeading = ReplyCollapse.make(text: longReply, longHeight: 1400, shortHeight: 290)
-  check(noOrphanHeading != nil && !noOrphanHeading!.head.contains("## 一、详细推导"),
-    "折叠边界不留下悬空的独立标题")
-  check(!ReplyCollapse.canCollapse("只有一段正文"), "单块内容不提供折叠")
-  check(ReplyCollapse.canCollapse("只有一段\n\n和结尾两段"), "两块及以上支持收起后文")
-  check(ReplyCollapse.blocks(longReply, limit: 3) == Array(parts.prefix(3)), "按上限截断切块与完整结果前缀一致")
-  check(ReplyCollapse.canCollapse(longReply), "多块正文可折叠且支持提前终止")
+  let midMath = StreamingMarkdown.split("推导如下：\n$$\na^2 + b^2")
+  check(midMath.stable == ["推导如下："] && midMath.tail == "$$\na^2 + b^2" && midMath.openFence,
+    "未闭合块级公式保留在尾部，前置段落已提交渲染")
+  let closedMath = StreamingMarkdown.split("推导如下：\n$$\na^2 + b^2 = c^2\n$$")
+  check(closedMath.stable == ["推导如下：", "$$\na^2 + b^2 = c^2\n$$"] && closedMath.tail.isEmpty && !closedMath.openFence,
+    "块级公式闭合后立即提交渲染，无需等到回复结束")
+  let inlineStream = StreamingMarkdown.split("第一段\n\n公式 $E = mc^2$ 正在输出")
+  check(inlineStream.stable == ["第一段"] && inlineStream.tail == "公式 $E = mc^2$ 正在输出" && !inlineStream.openFence,
+    "行内公式在当前段落内即可实时渲染")
+  let openCode = StreamingMarkdown.split("说明\n```python\nprint(1)")
+  check(openCode.stable == ["说明"] && openCode.openFence, "未闭合代码块暂用纯文本流式输出")
+  let closedCode = StreamingMarkdown.split("说明\n```python\nprint(1)\n```\n后续")
+  check(closedCode.stable == ["说明", "```python\nprint(1)\n```"] && closedCode.tail == "后续" && !closedCode.openFence,
+    "闭合后的代码块立即提交富文本渲染")
   let cachedFirst = ReplyMarkdown.cached(longReply)
   let cachedSecond = ReplyMarkdown.cached(longReply)
   check(cachedFirst.count == cachedSecond.count && cachedFirst.count == ReplyMarkdown(longReply).parts.count,

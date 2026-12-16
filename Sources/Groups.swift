@@ -1,11 +1,10 @@
 import Cocoa
 
-// Only stand-alone sessions are archived. Native conversations remain with their clients.
 struct GroupRecord: Codable {
   let id: UUID
   let date: Date
   var customTitle: String?
-  let config: IndependentConfig
+  var config: IndependentConfig
   let discussion: Discussion
   let sessions: [Participant: String]
   let draft: String
@@ -15,10 +14,9 @@ struct GroupRecord: Codable {
   let interrupted: [Participant]
   let followUps: [FollowUp]?
 
-  init?(_ room: Room) {
-    guard let config = room.independent else { return nil }
+  init(_ room: Room) {
     id = room.id
-    self.config = config
+    config = room.independent
     date = room.lastActivity
     customTitle = room.customTitle
     discussion = room.discussion
@@ -36,7 +34,7 @@ struct GroupRecord: Codable {
     let first = discussion.lines.first(where: { $0.speaker == "我" })?.text ?? draft
     let clean = first.prefix(80).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     if !clean.isEmpty { return String(clean.prefix(80)) }
-    return discussion.lines.first?.files?.first?.lastPathComponent ?? files?.first?.lastPathComponent ?? "新群聊"
+    return discussion.lines.first?.files?.first?.lastPathComponent ?? files?.first?.lastPathComponent ?? "新对话"
   }
   func restored() -> Room {
     let room = Room(independent: config, id: id)
@@ -49,6 +47,9 @@ struct GroupRecord: Codable {
     if let draftQuote { room.draftQuotes = [draftQuote] + (additionalDraftQuotes ?? []) }
     room.attachments = files ?? []
     if !interrupted.isEmpty {
+      if let last = room.discussion.lastQuestion() {
+        room.interruptedTargets = interrupted.filter { room.discussion.canReissue($0, for: last) }
+      }
       room.notice =
         "上次未收到 " + interrupted.map(\.rawValue).joined(separator: " 和 ") + " 的完整回复，未自动重发。"
     }
@@ -68,7 +69,7 @@ struct GroupStorage {
   }
   func read(_ id: UUID) throws -> GroupRecord {
     let record = try JSONDecoder().decode(GroupRecord.self, from: Data(contentsOf: file(id)))
-    guard record.id == id else { throw Fail("群聊编号不匹配。") }
+    guard record.id == id else { throw Fail("对话编号不匹配。") }
     return record
   }
   func remove(_ id: UUID) throws {
@@ -137,7 +138,6 @@ final class GroupHistory: ObservableObject {
   let storage = GroupStorage(folder: base.appendingPathComponent("Groups", isDirectory: true))
   let io = DispatchQueue(label: "Relay.groups", qos: .utility)
   @Published private(set) var entries = [UUID: Entry]()
-  @Published private(set) var pairs = [Pair]()
   @Published private(set) var active: Room?
   @Published private(set) var rooms = [UUID: Room]()
   @Published private(set) var loading: UUID?
@@ -148,18 +148,6 @@ final class GroupHistory: ObservableObject {
   // Inactive rooms can be unloaded after saving. Keep only their scroll bookmarks.
   private var bookmarks = [UUID: ReadingPosition]()
 
-  func room(for pair: Pair) -> Room? {
-    rooms.values.first { $0.pair?.sameChats(pair) == true }
-  }
-  func syncPairs() {
-    guard pairs != store.entries else { return }
-    pairs = store.entries
-    for room in rooms.values {
-      if let old = room.pair, !pairs.contains(where: { old.sameChats($0) }) {
-        clear(room)
-      }
-    }
-  }
   func load() {
     io.async { [self] in
       let urls =
@@ -200,7 +188,8 @@ final class GroupHistory: ObservableObject {
       rooms[room.id] = room
       room.armFollowUps()
     }
-    if let record = GroupRecord(room), entries[room.id] == nil {
+    let record = GroupRecord(room)
+    if entries[room.id] == nil {
       entries[room.id] = Entry(record)
     }
     if let previous { bookmarks[previous.id] = previous.readingPosition }
@@ -213,18 +202,13 @@ final class GroupHistory: ObservableObject {
     if currentOnly {
       let sources = active.map { room in
         [MessageSearch.Source(id: room.id,
-          title: room.pair?.displayName ?? entries[room.id]?.title ?? "当前对话",
+          title: entries[room.id]?.title ?? "当前对话",
           live: room.discussion.lines)]
       } ?? []
       return MessageSearch(sources: sources, storage: storage)
     }
     var sources = entries.values.sorted { $0.date > $1.date }.map {
       MessageSearch.Source(id: $0.id, title: $0.title, live: rooms[$0.id]?.discussion.lines)
-    }
-    for room in rooms.values {
-      if let pair = room.pair {
-        sources.append(.init(id: room.id, title: pair.displayName, live: room.discussion.lines))
-      }
     }
     if let index = sources.firstIndex(where: { $0.id == active?.id }) {
       sources.insert(sources.remove(at: index), at: 0)
@@ -248,7 +232,7 @@ final class GroupHistory: ObservableObject {
         guard selectionTicket == ticket, entries[id] != nil else { return }
         loading = nil
         guard let record else {
-          ask("无法打开群聊", "请检查本机记录是否仍然可用。")
+          ask("无法打开对话", "请检查本机记录是否仍然可用。")
           return
         }
         let room = record.restored()
@@ -259,7 +243,8 @@ final class GroupHistory: ObservableObject {
   }
 
   func save(_ room: Room, persisted: ((Bool) -> Void)? = nil) {
-    guard rooms[room.id] === room, let record = GroupRecord(room) else { return }
+    guard rooms[room.id] === room else { return }
+    let record = GroupRecord(room)
     let entry = Entry(record)
     if entries[record.id] != entry { entries[record.id] = entry }
     if record.discussion.lines.isEmpty && record.draft.isEmpty && record.draftQuote == nil && record.files == nil && record.sessions.isEmpty
@@ -278,8 +263,8 @@ final class GroupHistory: ObservableObject {
         guard writes[room.id] == ticket else { return }
         writes[room.id] = nil
         if case .failure = result {
-          room.notice = "群聊未能保存，请检查磁盘空间。"
-          status("群聊保存失败", "⇄ !")
+          room.notice = "对话未能保存，请检查磁盘空间。"
+          status("对话保存失败", "⇄ !")
         } else if active !== room && room.pending.isEmpty && room.followUps.isEmpty && room.loadingFiles == 0 {
           rooms[room.id] = nil
         }
@@ -294,13 +279,25 @@ final class GroupHistory: ObservableObject {
     room.customTitle = clean.isEmpty ? nil : clean
     save(room)
   }
-  func clear(_ room: Room) {
-    guard room.pair != nil else { return }
-    room.pending.removeAll()
-    try? FileManager.default.removeItem(at: Room.imageDirectory(room.id))
-    if active === room { active = nil }
-    rooms[room.id] = nil
-    bookmarks[room.id] = nil
+  func config(for id: UUID) throws -> IndependentConfig {
+    if let room = rooms[id] { return room.independent }
+    return try io.sync { try storage.read(id).config }
+  }
+  func updateModels(_ id: UUID, gpt: ModelOption?, gemini: ModelOption?) {
+    guard entries[id] != nil else { return }
+    if let room = rooms[id] {
+      room.updateModels(gpt: gpt, gemini: gemini)
+      return
+    }
+    do {
+      try io.sync {
+        var record = try storage.read(id)
+        record.config = record.config.updating(gpt: gpt, gemini: gemini)
+        try storage.save(record)
+      }
+    } catch {
+      ask("无法更新模型设置", error.localizedDescription)
+    }
   }
   func forget(_ id: UUID) {
     guard entries[id] != nil else { return }
@@ -325,10 +322,7 @@ final class GroupHistory: ObservableObject {
     try? FileManager.default.removeItem(at: Room.imageDirectory(id))
   }
   func shutdown() {
-    for room in rooms.values where room.pair != nil {
-      try? FileManager.default.removeItem(at: Room.imageDirectory(room.id))
-    }
-    for room in rooms.values where room.independent != nil {
+    for room in rooms.values {
       room.followUpTimer?.invalidate()
       save(room)
       room.stopAll()

@@ -20,8 +20,30 @@ for package in textual swiftui-math swift-concurrency-extras; do
   cp ".build/checkouts/$package/LICENSE" "$res/$package-LICENSE.txt"
 done
 cp .build/checkouts/SwiftMath/LICENSE "$res/SwiftMath-LICENSE.txt"
-codesign --force -s "${SIGN_IDENTITY:--}" --timestamp=none "$app"
+sign_identity="${SIGN_IDENTITY:-}"
+sign_label="$sign_identity"
+if [ -z "$sign_identity" ]; then
+  detected="$(security find-identity -v -p codesigning 2>/dev/null | awk '
+    match($0, /"[^"]+"/) {
+      name = substr($0, RSTART + 1, RLENGTH - 2)
+      if (name ~ /^Developer ID Application:/ && !dev_id) { dev_id = $2; dev_name = name }
+      else if (name ~ /^Apple Development:/ && !apple_dev) { apple_dev = $2; apple_name = name }
+    }
+    END {
+      if (dev_id) printf "%s\t%s\n", dev_id, dev_name
+      else if (apple_dev) printf "%s\t%s\n", apple_dev, apple_name
+    }
+  ' || true)"
+  if [ -n "$detected" ]; then
+    sign_identity="${detected%%$'\t'*}"
+    sign_label="${detected#*$'\t'}"
+  else
+    sign_identity="-"
+    sign_label="ad-hoc (-)"
+  fi
+fi
+codesign --force -s "$sign_identity" --timestamp=none "$app"
 codesign --verify --strict "$app"
 if [ -e .build/Relay.app ]; then mv .build/Relay.app "$work/old.app"; fi
 mv "$app" .build/
-echo "Built .build/Relay.app"
+echo "Built .build/Relay.app (signed with: $sign_label)"

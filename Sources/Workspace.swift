@@ -41,6 +41,7 @@ extension GroupHistory {
       panel.styleMask.formUnion([.miniaturizable, .fullSizeContentView])
       panel.titleVisibility = .hidden
       panel.titlebarAppearsTransparent = true
+      panel.customTrafficLights = true
       panel.backgroundColor = .textBackgroundColor
       panel.collectionBehavior.insert(.fullScreenPrimary)
       panel.contentView = workspaceView()
@@ -229,13 +230,11 @@ struct Workspace: View {
     let limit: Int
     let entries: Int
   }
-  @AppStorage("stackReplies") private var stackReplies = false
   @State private var hidden = false
   @State private var drawer = false
-  @State private var editingModels: Room?
-  @State private var resizeWidth: CGFloat?
+  @State private var editingModels: ModelSettingsTarget?
+  @State private var resizing = false
   @Environment(\.colorScheme) private var scheme
-  @State private var collapsed = Set<String>()
   @FocusState private var searchFocus: SearchField?
   private var key: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var recent: [GroupHistory.Entry] {
@@ -244,14 +243,6 @@ struct Workspace: View {
         || $0.folders.contains { $0.lastPathComponent.localizedCaseInsensitiveContains(key) }
     }
     return filtered.sorted { $0.date > $1.date }
-  }
-  private var pairs: [Pair] {
-    history.pairs.filter {
-      key.isEmpty
-        || [$0.displayName, $0.codexName, $0.agName].contains {
-          $0.localizedCaseInsensitiveContains(key)
-        }
-    }
   }
   private func open(_ action: () -> Void) {
     searchFocus = nil
@@ -269,50 +260,37 @@ struct Workspace: View {
         .foregroundStyle(.secondary).frame(width: 30, height: 30).contentShape(Rectangle())
     }.buttonStyle(.plain).help("切换侧边栏").accessibilityLabel("切换侧边栏")
   }
+  private func editModels(_ entry: GroupHistory.Entry) {
+    do {
+      editingModels = ModelSettingsTarget(
+        id: entry.id, title: entry.title, current: try history.config(for: entry.id))
+    } catch {
+      ask("无法读取模型设置", error.localizedDescription)
+    }
+  }
   @ViewBuilder private func actions(_ entry: GroupHistory.Entry) -> some View {
+    Button("模型与思考强度…") { editModels(entry) }
     Button("重命名…") { history.editTitle(entry) }
     Divider()
     Button("删除对话…", role: .destructive) {
-      if ask("删除这条对话？", entry.title + "\n将停止这场群聊的任务并删除本机记录。两端的会话仍会保留。", confirm: "删除") {
+      if ask("删除这条对话？", entry.title + "\n将停止这场对话的任务并删除本机记录。两端的会话仍会保留。", confirm: "删除") {
         history.forget(entry.id)
       }
-    }
-  }
-  @ViewBuilder private func actions(_ pair: Pair) -> some View {
-    Button("管理配对…") { controls.performAction { try controls.editPair(pair) } }
-    if let room = history.room(for: pair) {
-      Button("清空临时对话…", role: .destructive) {
-        if ask("清空这段对话？", "两端的原记录和配对会保留。", confirm: "清空") {
-          history.clear(room)
-        }
-      }.disabled(!room.pending.isEmpty || room.sending)
     }
   }
   private func section<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows)
     -> some View
   {
-    let folded = collapsed.contains(title)
-    return VStack(spacing: 2) {
-      Button {
-        if folded { collapsed.remove(title) } else { collapsed.insert(title) }
-      } label: {
-        HStack(spacing: 9) {
-          Text(verbatim: title).lineLimit(1).fontWeight(.medium)
-          Spacer()
-          Image(systemName: folded ? "chevron.right" : "chevron.down")
-            .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-        }.font(.system(size: 13)).foregroundStyle(.secondary)
-          .frame(height: 31).padding(.horizontal, 9).contentShape(Rectangle())
-      }.buttonStyle(.plain)
-      if !folded { rows() }
+    VStack(alignment: .leading, spacing: 2) {
+      Text(verbatim: title)
+        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
+        .frame(height: 24, alignment: .leading).padding(.horizontal, 11)
+      rows()
     }
   }
   private var list: some View {
     let request = SearchKey(text: key, limit: hitLimit, entries: history.entries.count)
     let matches = recent
-    let matched = pairs
-    let names = Dictionary(
-      uniqueKeysWithValues: PairStore.labels(history.pairs).map { ($0.pair.thread, $0.title) })
     return ScrollViewReader { reader in
       ScrollView {
         LazyVStack(spacing: 16) {
@@ -327,21 +305,6 @@ struct Workspace: View {
                 } actions: {
                   actions(entry)
                 }.id(entry.id)
-              }
-            }
-          }
-          if !matched.isEmpty {
-            section("已配对") {
-              ForEach(matched, id: \.thread) { pair in
-                let current = history.room(for: pair)
-                ChatRow(
-                  title: names[pair.thread] ?? pair.displayName,
-                  selected: history.active?.pair?.sameChats(pair) == true, room: current
-                ) {
-                  open { showRoom(pair, lines: []) }
-                } actions: {
-                  actions(pair)
-                }.id(pair.thread)
               }
             }
           }
@@ -366,7 +329,7 @@ struct Workspace: View {
                 Button("显示更多结果") { hitLimit += 50 }.buttonStyle(.link)
               }
             }
-          } else if matches.isEmpty && matched.isEmpty {
+          } else if matches.isEmpty {
             Text(key.isEmpty ? "还没有对话" : "没有匹配结果").foregroundStyle(.secondary).padding(.top, 20)
           }
         }.padding(.horizontal, 12).padding(.vertical, 12)
@@ -383,13 +346,7 @@ struct Workspace: View {
       }
       .onChange(of: history.active?.id) { _, id in
         guard let id else { return }
-        if let pair = history.active?.pair {
-          collapsed.remove("已配对")
-          reader.scrollTo(pair.thread)
-        } else {
-          collapsed.remove("最近对话")
-          reader.scrollTo(id)
-        }
+        reader.scrollTo(id)
       }
     }
   }
@@ -400,7 +357,7 @@ struct Workspace: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
           .overlay { TitleDragArea() }
         toggle(narrow)
-      }.padding(.leading, 92).padding(.trailing, 14).frame(height: 50)
+      }.padding(.leading, 92).padding(.trailing, 14).frame(height: 40)
       Button {
         open { controls.openIndependent() }
       } label: {
@@ -433,9 +390,6 @@ struct Workspace: View {
       }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.horizontal, 21)
     }.frame(width: 260)
       .background(scheme == .dark ? Color(white: 0.115) : Color(white: 0.978))
-      .onChange(of: query) { _, value in
-        if !value.isEmpty { collapsed.removeAll() }
-      }
       .onChange(of: searchFocus) { _, value in
         if value == .sidebar { history.active?.suggestion = nil }
       }
@@ -451,22 +405,45 @@ struct Workspace: View {
         .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
     }.buttonStyle(.plain).help("搜索当前对话").accessibilityLabel("搜索当前对话")
   }
-  private var layoutButton: some View {
-    let action = stackReplies ? "左右并排显示回答" : "上下排列回答"
-    return Button {
-      stackReplies.toggle()
-    } label: {
-      Image(systemName: stackReplies ? "rectangle.split.2x1" : "rectangle.split.1x2")
-        .font(.system(size: 16)).foregroundStyle(.secondary)
-        .frame(width: 30, height: 30).contentShape(Rectangle())
-    }.buttonStyle(.plain).help(action).accessibilityLabel(action)
+  @ViewBuilder private func folderControl(_ entry: GroupHistory.Entry) -> some View {
+    let label = HStack(spacing: 4) {
+      Image(systemName: "folder").font(.system(size: 11))
+      Text(verbatim: entry.folderLabel).lineLimit(1)
+    }.font(.system(size: 12)).foregroundStyle(.secondary)
+      .padding(.horizontal, 6).padding(.vertical, 3)
+      .contentShape(RoundedRectangle(cornerRadius: 6))
+    if entry.folders.count == 1, let folder = entry.folders.first {
+      Button {
+        NSWorkspace.shared.open(folder)
+      } label: {
+        label
+      }
+      .buttonStyle(.plain)
+      .help(folder.path + "\n点击在访达中打开")
+      .accessibilityLabel("在访达中打开 " + folder.lastPathComponent)
+    } else if !entry.folders.isEmpty {
+      Menu {
+        ForEach(entry.folders, id: \.path) { folder in
+          Button {
+            NSWorkspace.shared.open(folder)
+          } label: {
+            Label(folder.lastPathComponent, systemImage: "folder")
+          }
+        }
+      } label: {
+        label
+      }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .help(entry.folders.map(\.path).joined(separator: "\n") + "\n点击选择在访达中打开")
+      .accessibilityLabel("工作文件夹")
+    }
   }
-  private func header(_ narrow: Bool, sidebarVisible: Bool, canSplit: Bool, width: CGFloat) -> some View {
+  private func header(_ narrow: Bool, sidebarVisible: Bool, width: CGFloat) -> some View {
     HStack(spacing: 12) {
       if !sidebarVisible { toggle(narrow) }
       if finding, let room = history.active {
         if width >= 680 {
-          Text(verbatim: room.pair?.displayName ?? history.entries[room.id]?.title ?? "")
+          Text(verbatim: history.entries[room.id]?.title ?? "")
             .font(.system(size: 14, weight: .semibold)).lineLimit(1)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .overlay { TitleDragArea() }
@@ -476,36 +453,21 @@ struct Workspace: View {
           room.focusDraft = true
         }.frame(maxWidth: width >= 680 ? 400 : .infinity).layoutPriority(1).id(room.id)
       } else if let room = history.active, let entry = history.entries[room.id] {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
           Text(verbatim: entry.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-          Label(entry.folderLabel, systemImage: "folder").font(.system(size: 12))
-            .foregroundStyle(.secondary).lineLimit(1)
-            .help(entry.folders.map(\.path).joined(separator: "\n"))
-          Spacer(minLength: 2)
-        }.frame(maxHeight: .infinity).overlay { TitleDragArea() }
+            .frame(maxHeight: .infinity)
+            .overlay { TitleDragArea() }
+          folderControl(entry).fixedSize()
+          TitleDragArea().frame(minWidth: 2, maxWidth: .infinity, maxHeight: .infinity)
+        }.frame(maxHeight: .infinity)
         findButton
-        if canSplit { layoutButton }
         Menu {
-          Button("模型与思考强度…") { editingModels = room }
           actions(entry)
         } label: {
-          Image(systemName: "ellipsis")
+          Image(systemName: "ellipsis").font(.system(size: 15))
+            .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("对话选项")
-      } else if let selected = history.active?.pair,
-        let pair = history.pairs.first(where: { $0.sameChats(selected) })
-      {
-        Label(pair.displayName, systemImage: "link").font(.system(size: 14, weight: .semibold))
-          .lineLimit(1).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-          .overlay { TitleDragArea() }
-        findButton
-        if canSplit { layoutButton }
-        Menu {
-          actions(pair)
-        } label: {
-          Image(systemName: "ellipsis")
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("配对选项")
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
       } else {
         TitleDragArea()
       }
@@ -513,11 +475,12 @@ struct Workspace: View {
         Button {
           controls.openIndependent()
         } label: {
-          Image(systemName: "square.and.pencil")
+          Image(systemName: "square.and.pencil").font(.system(size: 15))
+            .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("新对话").accessibilityLabel("新对话")
       }
-    }.padding(.leading, sidebarVisible ? 27 : 88).padding(.trailing, 24).frame(height: 50)
+    }.padding(.leading, sidebarVisible ? 27 : 92).padding(.trailing, 24).frame(height: 40)
   }
   private var welcome: some View {
     VStack(spacing: 18) {
@@ -540,25 +503,21 @@ struct Workspace: View {
           Color.primary.opacity(0.065).frame(width: 1)
         }
         GeometryReader { detail in
-          let canSplit = (resizeWidth ?? detail.size.width) >= 1040
           VStack(spacing: 0) {
-            header(narrow, sidebarVisible: visible, canSplit: canSplit, width: detail.size.width)
+            header(narrow, sidebarVisible: visible, width: detail.size.width)
             if history.loading != nil {
               ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let active = history.active {
-              RoomView(room: active, sideBySide: canSplit && !stackReplies, resizing: resizeWidth != nil).id(active.id)
+              RoomView(room: active, resizing: resizing).id(active.id)
             } else {
               welcome
             }
           }.background(Color(nsColor: .textBackgroundColor))
-            .onRelayCommand { action in
-              if action == .layout && canSplit { stackReplies.toggle() }
-            }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { event in
-              if event.object as? NSWindow === history.window { resizeWidth = detail.size.width }
+              if event.object as? NSWindow === history.window { resizing = true }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { event in
-              if event.object as? NSWindow === history.window { resizeWidth = nil }
+              if event.object as? NSWindow === history.window { resizing = false }
             }
         }
       }
@@ -572,9 +531,6 @@ struct Workspace: View {
       .onChange(of: history.active?.id) { _, id in
         finding = false
         if let id, let entry = history.entries[id], !recent.contains(entry) { query = "" }
-        if let pair = history.active?.pair, !pairs.contains(where: { $0.sameChats(pair) }) {
-          query = ""
-        }
       }
       .onRelayCommand { action in
         switch action {
@@ -592,6 +548,10 @@ struct Workspace: View {
         }
       }
     }.ignoresSafeArea().frame(minWidth: 480, minHeight: 510)
-      .sheet(item: $editingModels) { room in ModelSettings(room: room) }
+      .sheet(item: $editingModels) { target in
+        ModelSettings(target: target) { gpt, gemini in
+          history.updateModels(target.id, gpt: gpt, gemini: gemini)
+        }
+      }
   }
 }

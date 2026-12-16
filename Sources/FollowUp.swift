@@ -42,7 +42,7 @@ struct FollowUp: Codable {
 
 extension Room {
   func scheduleFollowUp(_ line: DiscussionLine, at date: Date) {
-    guard independent != nil, groups.rooms[id] === self,
+    guard groups.rooms[id] === self,
       let model = Participant(rawValue: line.speaker), let session = sessions[model],
       pending[model]?.question.followUpTo != line.id else { return }
     let item = FollowUp(answer: line.id, model: model, session: session, due: date)
@@ -74,7 +74,8 @@ extension Room {
   }
 
   private func runFollowUp() {
-    guard groups.rooms[id] === self, let config = independent else { return }
+    guard groups.rooms[id] === self else { return }
+    let config = independent
     guard let next = followUps.filter({ pending[$0.model] == nil }).min(by: { $0.due < $1.due }),
       next.due <= Date() else { armFollowUps(); return }
     followUps.removeAll { $0.answer == next.answer }

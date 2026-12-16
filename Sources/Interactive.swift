@@ -157,6 +157,7 @@ final class CLIJob {
 
   private var questions = [JSON]()
   private var permissionIssue: String?
+  private(set) var autoForked = false
   private var approvals = CodexApprovals()
   private var geminiCalls = [String: JSON]()
   private var choice: ((ChoiceWait) -> Void)?
@@ -361,7 +362,9 @@ final class CLIJob {
 
   // Retry is offered only before turn/start or session/prompt. Once a question
   // may have reached the model, a second send could repeat an action.
-  private func openSession(_ params: JSON, previous: String?, fork: Bool, canFork: Bool) throws {
+  private func openSession(
+    _ params: JSON, previous: String?, fork: Bool, canFork: Bool, unarchived: Bool = false
+  ) throws {
     let method: String
     if previous == nil { method = acp ? "session/new" : "thread/start" }
     else if fork { method = acp ? "session/fork" : "thread/fork" }
@@ -376,6 +379,24 @@ final class CLIJob {
       session = id
     } catch where previous != nil {
       let reason = (error as? Fail)?.description ?? error.localizedDescription
+      if !acp, !unarchived, let previous, reason.contains("is archived") {
+        do {
+          _ = try request("thread/unarchive", ["threadId": previous])
+        } catch {
+          let detail = (error as? Fail)?.description ?? error.localizedDescription
+          throw ResumeFailure(message: "无法取消归档原对话。" + detail, canFork: canFork)
+        }
+        try openSession(params, previous: previous, fork: fork, canFork: canFork, unarchived: true)
+        return
+      }
+      if !fork, canFork, reason.contains("already has an active writer") {
+        var forkParams = params
+        if !acp { forkParams["deferGoalContinuation"] = true }
+        autoForked = true
+        try openSession(
+          forkParams, previous: previous, fork: true, canFork: canFork, unarchived: unarchived)
+        return
+      }
       let message = reason.contains("already has an active writer")
         ? "Codex 正在占用这条对话。释放后可重试，或在新分支继续。"
         : (fork ? "无法创建分支。" : "无法恢复原对话。") + reason
@@ -399,6 +420,13 @@ final class CLIJob {
     }
     if fork { p["deferGoalContinuation"] = true }
     try openSession(p, previous: previous, fork: fork, canFork: true)
+    // Archive Relay's Codex thread when the turn ends so it stays out of Codex Desktop's sidebar.
+    defer {
+      turn = ""
+      if !session.isEmpty && process.isRunning {
+        _ = try? rpc.result("thread/archive", ["threadId": session])
+      }
+    }
     var args: JSON = ["threadId": session, "model": config.gpt.id, "input": try q.inputParts(gemini: false)]
     if !config.gpt.effort.isEmpty { args["effort"] = config.gpt.effort }
     let response = try request("turn/start", args)

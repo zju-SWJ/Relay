@@ -77,6 +77,11 @@ struct IndependentConfig: Codable {
     return first.lastPathComponent + (folders.count > 1 ? " +\(folders.count - 1)" : "")
   }
   func option(_ target: Participant) -> ModelOption { target == .gpt ? gpt : gemini }
+  func updating(gpt: ModelOption? = nil, gemini: ModelOption? = nil) -> IndependentConfig {
+    IndependentConfig(
+      directory: directory, gpt: gpt ?? self.gpt, gemini: gemini ?? self.gemini,
+      additional: additional)
+  }
 }
 
 private struct ModelPopup: NSViewRepresentable {
@@ -213,32 +218,43 @@ private struct ModelFields: View {
   }
 }
 
+struct ModelSettingsTarget: Identifiable {
+  let id: UUID
+  let title: String
+  let current: IndependentConfig
+}
+
 struct ModelSettings: View {
-  let room: Room
+  let target: ModelSettingsTarget
+  let apply: (ModelOption?, ModelOption?) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var gpt: ModelOption?
   @State private var gemini: ModelOption?
 
   var body: some View {
-    if let current = room.independent {
-      VStack(alignment: .leading, spacing: 18) {
+    let current = target.current
+    VStack(alignment: .leading, spacing: 18) {
+      VStack(alignment: .leading, spacing: 4) {
         Text("模型与思考强度").font(.system(size: 20, weight: .semibold))
-        ModelFields(current: current, gpt: $gpt, gemini: $gemini)
-        Divider()
-        HStack {
-          Text("仅对当前群聊生效，正在进行的回答不受影响。")
-            .font(.callout).foregroundStyle(.secondary)
-          Spacer()
-          Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-          Button("保存") {
-            room.updateModels(gpt: gpt, gemini: gemini)
-            dismiss()
-          }.keyboardShortcut(.defaultAction)
-            .disabled((gpt ?? current.gpt).key == current.gpt.key
-              && (gemini ?? current.gemini).key == current.gemini.key)
-        }.controlSize(.large)
-      }.padding(24).frame(width: 600).fixedSize(horizontal: false, vertical: true)
-    }
+        if !target.title.isEmpty {
+          Text(verbatim: target.title).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+      }
+      ModelFields(current: current, gpt: $gpt, gemini: $gemini)
+      Divider()
+      HStack {
+        Text("仅对该对话生效，正在进行的回答不受影响。")
+          .font(.callout).foregroundStyle(.secondary)
+        Spacer()
+        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("保存") {
+          apply(gpt, gemini)
+          dismiss()
+        }.keyboardShortcut(.defaultAction)
+          .disabled((gpt ?? current.gpt).key == current.gpt.key
+            && (gemini ?? current.gemini).key == current.gemini.key)
+      }.controlSize(.large)
+    }.padding(24).frame(width: 600).fixedSize(horizontal: false, vertical: true)
   }
 }
 
@@ -248,9 +264,39 @@ func projectFolders(_ urls: [URL]) -> [URL] {
     $0.isFileURL && seen.insert($0.path).inserted
   }
 }
+
+enum RecentFolders {
+  private static let key = "recentFolders"
+  private static let legacyKey = "freshFolder"
+  static let limit = 5
+
+  private static func exists(_ url: URL) -> Bool {
+    var dir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue
+  }
+
+  static func load(_ defaults: UserDefaults = .standard) -> [URL] {
+    let saved = (defaults.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0) }
+    let legacy = defaults.url(forKey: legacyKey).map { [$0] } ?? []
+    return Array(projectFolders(saved + legacy).prefix(limit))
+  }
+
+  static func record(_ urls: [URL], in defaults: UserDefaults = .standard) {
+    let combined = Array(projectFolders(urls + load(defaults)).prefix(limit))
+    defaults.set(combined.map(\.path), forKey: key)
+    if let first = combined.first { defaults.set(first, forKey: legacyKey) }
+  }
+
+  static func suggestions(from entries: [GroupHistory.Entry], defaults: UserDefaults = .standard) -> [URL] {
+    let fromHistory = entries.sorted { $0.date > $1.date }.flatMap(\.folders)
+    return Array(projectFolders(load(defaults) + fromHistory).filter(exists).prefix(limit))
+  }
+}
+
 struct IndependentSetup: View {
   let finish: (IndependentConfig?) -> Void
   @State var folders = [URL]()
+  var recentFolders = [URL]()
   @State var gpt: ModelOption?
   @State var gemini: ModelOption?
   @State var expanded = false
@@ -292,7 +338,7 @@ struct IndependentSetup: View {
                 folders.removeAll { $0 == url }
               } label: {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-              }.buttonStyle(.plain).help("从本次群聊移除").accessibilityLabel(
+              }.buttonStyle(.plain).help("从本次对话移除").accessibilityLabel(
                 "移除 " + url.lastPathComponent)
             }.frame(height: 32)
           }
@@ -302,11 +348,48 @@ struct IndependentSetup: View {
         .overlay { if folders.isEmpty { Text("可一次选择多个文件夹").foregroundStyle(.secondary) } }
         .padding(.vertical, 6).background(
           Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+      if !recentFolders.isEmpty {
+        HStack(spacing: 8) {
+          Text("最近").font(.caption).foregroundStyle(.secondary)
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+              ForEach(recentFolders, id: \.path) { url in
+                let active = folders.contains(url)
+                Button {
+                  if NSEvent.modifierFlags.contains(.option) {
+                    folders = projectFolders(folders + [url])
+                  } else {
+                    folders = [url]
+                  }
+                } label: {
+                  HStack(spacing: 4) {
+                    Image(systemName: "folder").font(.system(size: 11))
+                    Text(verbatim: url.lastPathComponent).lineLimit(1)
+                  }
+                  .font(.system(size: 12, weight: active ? .medium : .regular))
+                  .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                  .padding(.horizontal, 9).padding(.vertical, 4)
+                  .background(
+                    active ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.045),
+                    in: Capsule()
+                  )
+                  .overlay(
+                    Capsule().strokeBorder(
+                      active ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06))
+                  )
+                }
+                .buttonStyle(.plain)
+                .help(url.path + "\n点击设为工作文件夹，按住 ⌥ 点击追加")
+              }
+            }
+          }
+        }.padding(.top, 2)
+      }
     }
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      Text("新建群聊").font(.system(size: 23, weight: .semibold))
+      Text("新对话").font(.system(size: 23, weight: .semibold))
       Text("GPT 和 Gemini 都可以按各自权限读写这些文件夹。").font(.system(size: 14)).foregroundStyle(.secondary)
       projects
       VStack(alignment: .leading, spacing: expanded ? 12 : 0) {
@@ -337,7 +420,7 @@ struct IndependentSetup: View {
         Text("聊天记录保存在本机。").font(.callout).foregroundStyle(.secondary)
         Spacer()
         Button("取消") { finish(nil) }.keyboardShortcut(.cancelAction)
-        Button("进入群聊") {
+        Button("开始对话") {
           guard let directory = folders.first, let gpt, let gemini else { return }
           let valid = folders.filter { url in
             var folder: ObjCBool = false
@@ -349,7 +432,7 @@ struct IndependentSetup: View {
             ask("文件夹不可用", "已移除找不到的文件夹，请重新核对。")
             return
           }
-          UserDefaults.standard.set(directory, forKey: "freshFolder")
+          RecentFolders.record(folders)
           UserDefaults.standard.set(gpt.key, forKey: "freshGPT")
           UserDefaults.standard.set(gemini.key, forKey: "freshGemini")
           finish(
@@ -363,12 +446,14 @@ struct IndependentSetup: View {
 }
 func chooseIndependent() -> IndependentConfig? {
   var result: IndependentConfig?
+  let recent = RecentFolders.suggestions(from: Array(groups.entries.values))
+  let initial = RecentFolders.load().first.map { [$0] } ?? recent.first.map { [$0] } ?? []
   let view = IndependentSetup(
     finish: {
       result = $0
       NSApp.stopModal()
-    }, folders: UserDefaults.standard.url(forKey: "freshFolder").map { [$0] } ?? [])
-  let window = RelayWindow(title: "新建群聊")
+    }, folders: initial, recentFolders: recent)
+  let window = RelayWindow(title: "新对话")
   window.titleVisibility = .hidden
   window.titlebarAppearsTransparent = true
   window.present(view, fitContent: true)
@@ -412,7 +497,11 @@ extension Room {
           DispatchQueue.main.async { [weak self] in
             guard let self, self.pending[target]?.token == slot.token else { return }
             self.received(q, session: session)
-            if fork { self.notice = "\(target.rawValue) 已转到新分支，后续消息将发到这里。" }
+            if job.autoForked {
+              self.notice = "\(target.rawValue) 原对话被占用，已自动转到新分支，后续消息将发到这里。"
+            } else if fork {
+              self.notice = "\(target.rawValue) 已转到新分支，后续消息将发到这里。"
+            }
           }
         }
       }
@@ -436,8 +525,9 @@ extension Room {
     }
   }
   func retry(_ model: Participant, fork: Bool = false) {
-    guard let config = independent, let slot = pending[model], let failure = slot.resumeFailure,
+    guard let slot = pending[model], let failure = slot.resumeFailure,
       !fork || failure.canFork, jobs[model] == nil else { return }
+    let config = independent
     let question = slot.question
     if question.followUpTo == nil {
       do { try Draft.validateFiles(question.line.files ?? []) }

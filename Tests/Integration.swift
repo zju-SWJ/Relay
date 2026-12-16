@@ -1,3 +1,4 @@
+import Carbon
 import SwiftUI
 do {
   let suite = "RelayKeys-\(UUID().uuidString)"
@@ -7,13 +8,9 @@ do {
     defaults.removePersistentDomain(forName: suite)
     keyBindings = initial
   }
-  let custom = Chord(kVK_ANSI_T, controlKey | optionKey, "T")
-  try custom.save(defaults)
   keyBindings = ShortcutMap.load(defaults)
-  check(keyBindings[.forward] == custom, "原来的转发键继续生效")
-  check(keyBindings.workspaceAction(for: custom) == nil, "在主窗口不触发转发")
   check(RelayAction.sections.flatMap { $0.1 } == RelayAction.allCases, "所有操作都能在设置页找到")
-  for action in RelayAction.allCases where action != .forward {
+  for action in RelayAction.allCases {
     check(keyBindings.workspaceAction(for: action.standard) == action && !action.standard.reserved,
       "默认快捷键唯一且不占用编辑键：\(action.title)")
   }
@@ -40,7 +37,7 @@ do {
   check(keyBindings[.search] == RelayAction.search.standard, "保存前不改变当前按键")
   try settings.draft.save(defaults)
   keyBindings = ShortcutMap.load(defaults)
-  check(keyBindings == settings.draft && keyBindings[.forward] == custom, "保存后同时恢复主窗口键和转发键")
+  check(keyBindings == settings.draft, "保存后恢复主窗口快捷键")
   var received: [RelayAction] = []
   panel.commandHandler = { received.append($0) }
   _ = panel.performKeyEquivalent(with: press(kVK_ANSI_F, "f"))
@@ -75,7 +72,7 @@ do {
   old.discussion.accept(q, reply: String(repeating: "前文", count: 120) + "SearchKey\n找到")
   let reply = old.discussion.lines.last!
   history.select(old)
-  let active = Room(fixture, [DiscussionLine("Gemini", "SEARCHKEY 临时消息")])
+  let active = makeRoom([DiscussionLine("Gemini", "SEARCHKEY 临时消息")])
   history.select(active)
   check(waitUntil { history.rooms[old.id] == nil }, "全文检索测试先释放历史群聊")
   let scopedSearch = history.messageSearch(currentOnly: true)
@@ -253,7 +250,7 @@ do {
   check(add?.0 == room.id && add?.1 == line.id, "引用只绑定群聊和原回答")
   room.input = "@Gemini "
   room.quoteSelection("文字", from: line.id)
-  let saved = try JSONEncoder().encode(GroupRecord(room)!)
+  let saved = try JSONEncoder().encode(GroupRecord(room))
   let reopened = try JSONDecoder().decode(GroupRecord.self, from: saved).restored()
   check(reopened.input == "@Gemini " && reopened.draftQuotes == room.draftQuotes, "重开时保留引用草稿")
   check(!String(decoding: saved, as: UTF8.self).contains("additionalDraftQuotes"), "单段草稿仍使用原归档字段")
@@ -263,14 +260,14 @@ do {
   let history = GroupHistory()
   history.select(reopened)
   reopened.readingPosition = ReadingPosition(row: .message(peer.id), offset: 42)
-  history.select(Room(fixture, []))
+  history.select(makeRoom())
   check(waitUntil { history.rooms[reopened.id] == nil }, "切走后多段草稿成功保存并释放")
   history.open(reopened.id)
   check(waitUntil { history.active?.id == reopened.id } && history.active?.draftQuotes == reopened.draftQuotes
     && history.active?.input == "@Gemini ", "重新打开后还原多个来源和接收方")
   check(history.active?.readingPosition?.row == .message(peer.id)
     && history.active?.readingPosition?.offset == 42, "释放群聊后仍能恢复阅读位置")
-  check(try JSONDecoder().decode(GroupRecord.self, from: JSONEncoder().encode(GroupRecord(reopened)!))
+  check(try JSONDecoder().decode(GroupRecord.self, from: JSONEncoder().encode(GroupRecord(reopened)))
     .restored().readingPosition == nil, "阅读位置不写入群聊归档")
   history.forget(reopened.id)
   reopened.draftQuotes.removeAll()
@@ -310,73 +307,6 @@ do {
   }
 }
 let releaseFile = mockPath.appendingPathComponent("release")
-let localReader = CodexReader()
-let firstSession = try localReader.info(testID, turns: false)["test"] as? String
-let secondSession = try localReader.info(testID, turns: true)["test"] as? String
-check(firstSession != nil && firstSession == secondSession, "同一读取器复用进程")
-
-do {
-  let r = Room(Pair(thread: testID, conversation: "local", codexName: "A", agName: "B"), [])
-  groups.select(r)
-  let question = r.discussion.begin([.gpt], "paired")[0]
-  r.pending[.gpt] = Pending(question: question)
-  r.received(question)
-  let questionFile = base.appendingPathComponent("paired-question")
-  let readsFile = base.appendingPathComponent("paired-reads")
-  try question.prompt.write(to: questionFile, atomically: true, encoding: .utf8)
-  let name = "local.relay.test." + UUID().uuidString
-  observeCodexUpdates(name)
-  let hooks = try JSONSerialization.jsonObject(with: Data(contentsOf: testRoot.appendingPathComponent("CodexHooks.json"))) as! JSON
-  let stop = (hooks["hooks"] as! [String: [JSON]])["Stop"]![0]
-  let command = ((stop["hooks"] as! [JSON])[0]["command"] as! String)
-    .replacingOccurrences(of: "local.relay.codex.updated", with: name)
-  let home = testRoot.appendingPathComponent("test home")
-  let pairs = home.appendingPathComponent("Library/Application Support/Relay/pairs.json")
-  try FileManager.default.createDirectory(at: pairs.deletingLastPathComponent(), withIntermediateDirectories: true)
-  try JSONEncoder().encode([r.pair!]).write(to: pairs)
-  func stopHook(_ session: String) throws {
-    let process = Process(), input = Pipe(), output = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/bin/sh")
-    process.arguments = ["-c", command]
-    process.environment = ["HOME": home.path]
-    process.standardInput = input
-    process.standardOutput = output
-    try process.run()
-    try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject:
-      ["hook_event_name": "Stop", "session_id": session, "last_assistant_message": "UNVERIFIED"]))
-    try input.fileHandleForWriting.close()
-    process.waitUntilExit()
-    check(process.terminationStatus == 0 && output.fileHandleForReading.readDataToEndOfFile() == Data("{}\n".utf8),
-      "通知不影响 Codex 的结束决定")
-  }
-  r.listen(.gpt)
-  check(waitUntil { r.pending[.gpt]?.phase == .writing }, "配对首查进行中")
-  try Data().write(to: releaseFile)
-  try stopHook(UUID().uuidString)
-  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
-  check(r.discussion.lines.count == 1, "非配对通知不提前读取")
-  let before = Date()
-  try stopHook(testID)
-  try stopHook(testID)
-  check(waitUntil { r.pending.isEmpty } && Date().timeIntervalSince(before) < 1.2, "配对通知提前接收")
-  check(r.discussion.lines.count == 2 && r.discussion.lines.last?.text == "PAIRED_REPLY", "只接收核对后的最终回复一次")
-  let reads = try String(contentsOf: readsFile, encoding: .utf8).split(separator: "\n")
-  check(reads.count == 2 && Set(reads).count == 1, "重复通知复用同一读取连接")
-  let fallback = r.discussion.begin([.gpt], "fallback")[0]
-  try fallback.prompt.write(to: questionFile, atomically: true, encoding: .utf8)
-  r.pending[.gpt] = Pending(question: fallback)
-  r.received(fallback)
-  r.listen(.gpt, manual: false)
-  r.pauseReading(.gpt)
-  try stopHook(testID)
-  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.85))
-  check(r.pending[.gpt]?.paused != nil && r.discussion.lines.count == 3, "通知不会恢复暂停接收的对话")
-  r.listen(.gpt, manual: false)
-  check(waitUntil { r.pending.isEmpty } && r.discussion.lines.count == 4, "无通知也能按原定时检查接收")
-  groups.clear(r)
-  for file in [questionFile, readsFile, releaseFile] { try FileManager.default.removeItem(at: file) }
-}
-
 for initial in Participant.allCases {
   let follow: Participant = initial == .gpt ? .gemini : .gpt
   let r = Room(independent: mockConfig)
@@ -425,7 +355,7 @@ do {
   r.send()
   check(waitUntil { r.pending[.gpt]?.preview == "GPT 第一段" && r.pending[.gemini]?.preview == "Gemini 第一段" },
     "首段独立可见，不展示其他消息、思考或进度说明")
-  let archive = String(decoding: try JSONEncoder().encode(GroupRecord(r)!), as: UTF8.self)
+  let archive = String(decoding: try JSONEncoder().encode(GroupRecord(r)), as: UTF8.self)
   var snapshot = r.discussion
   check(!archive.contains("第一段") && !snapshot.begin([.gpt], "追问")[0].prompt.contains("第一段"),
     "生成时保存与转发均不包含预览")
@@ -457,17 +387,17 @@ do {
   let ids = r.sessions
   r.input = "保留草稿"
   r.updateModels(gpt: cliGPT[0], gemini: nil)
-  check(r.independent?.gemini == fakeOption && r.pending.values.allSatisfy { $0.setting == fakeOption.detail },
+  check(r.independent.gemini == fakeOption && r.pending.values.allSatisfy { $0.setting == fakeOption.detail },
         "调整一侧不改变另一侧或运行中的模型")
   r.updateModels(gpt: nil, gemini: cliGemini[0])
-  check(r.input == "保留草稿" && r.sessions == ids && r.independent?.additional == [mockPath.deletingLastPathComponent()],
+  check(r.input == "保留草稿" && r.sessions == ids && r.independent.additional == [mockPath.deletingLastPathComponent()],
         "保留原会话、文件夹和草稿")
   try Data().write(to: releaseFile)
   check(waitUntil { r.pending.isEmpty } && r.discussion.lines.suffix(2).allSatisfy { $0.setting == fakeOption.detail },
         "切换前发送的回答仍显示原模型")
   groups.io.sync {}
   let saved = try groups.storage.read(r.id).restored()
-  check(saved.independent?.gpt == cliGPT[0] && saved.independent?.gemini == cliGemini[0] && saved.sessions == ids,
+  check(saved.independent.gpt == cliGPT[0] && saved.independent.gemini == cliGemini[0] && saved.sessions == ids,
         "切换后的两端配置随群聊保存")
   for i in 0...1 {
     if i == 1 { saved.updateModels(gpt: cliGPT[i], gemini: cliGemini[i]) }
@@ -495,9 +425,9 @@ check(double.discussion.lines.count == 1 && double.discussion.lines[0].report ==
 check(double.pending[.gpt]?.pastActivities.map(\.phase) == [.searching]
   && double.pending[.gemini]?.pastActivities.map(\.phase) == [.reading],
   "两端只显示本轮活动，不重复显示当前动作，忽略无关会话和无类型的工具增量")
-let liveArchive = String(decoding: try JSONEncoder().encode(GroupRecord(double)!), as: UTF8.self)
+let liveArchive = String(decoding: try JSONEncoder().encode(GroupRecord(double)), as: UTF8.self)
 check(!["PRIVATE_TOOL_DETAIL", "读取文件", "搜索", "pastActivities"].contains(where: liveArchive.contains)
-  && GroupRecord(double)!.restored().pending.isEmpty, "运行时保存不包含活动，重开无临时列表")
+  && GroupRecord(double).restored().pending.isEmpty, "运行时保存不包含活动，重开无临时列表")
 let otherRoom = Room(independent: mockConfig)
 otherRoom.input = "另一条对话的草稿"
 groups.select(otherRoom)
@@ -552,38 +482,13 @@ RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
 check(
   groups.active?.id == double.id && groups.entries[older.id] == nil
     && !FileManager.default.fileExists(atPath: groups.storage.file(older.id).path), "读取过程中删除不会复活")
-let legacy = try JSONEncoder().encode(GroupRecord(double)!)
+let legacy = try JSONEncoder().encode(GroupRecord(double))
 check(
   try JSONDecoder().decode(GroupRecord.self, from: legacy).restored().customTitle == nil,
   "旧版记录无需自定义标题")
-let longTitle = String(repeating: "同题研究", count: 12)
-func samplePair(_ ending: String) -> Pair {
-  Pair(
-    thread: UUID().uuidString.lowercased(), conversation: UUID().uuidString.lowercased(),
-    codexName: longTitle + ending, agName: "Gemini")
-}
-let pairOne = samplePair("甲")
-let pairTwo = samplePair("乙")
-try store.bind(pairOne)
-try store.bind(pairTwo)
-check(Set(store.menuPairs.map(\.title)).count == 2, "长配对名保留尾部")
-try store.update(pairOne) { $0.rename("实验") }
-try store.update(pairTwo) { $0.rename("实验") }
-check(Set(store.menuPairs.map(\.title)).count == 2, "同名配对可区分")
-let leftRoom = Room(pairOne, [])
-let rightRoom = Room(pairTwo, [])
-groups.select(leftRoom)
-groups.select(rightRoom)
 controls.rebuildMenu()
-check(groups.room(for: pairOne) === leftRoom && groups.room(for: pairTwo) === rightRoom, "每组配对分开管理")
-check(
-  groups.pairs == store.entries && groups.active === rightRoom,
-  "名称同步到已打开窗口")
-groups.clear(leftRoom)
-check(groups.room(for: pairOne) == nil && groups.room(for: pairTwo) === rightRoom, "关闭一组保留另一组")
-groups.save(rightRoom)
-groups.io.sync {}
-check(!FileManager.default.fileExists(atPath: groups.storage.file(rightRoom.id).path), "配对群聊不落盘")
+let standbyRoom = makeRoom()
+groups.select(standbyRoom)
 
 for author in Participant.allCases {
   let other = author.peer
@@ -616,7 +521,12 @@ for participant in Participant.allCases {
   let initial = try String(contentsOf: targetFile, encoding: .utf8)
   let sent = r.discussion.lines[0].addedAt!
   check(initial.contains("群聊") && initial.hasSuffix("【第 1 轮 · 我 · \(Question.timestamp(sent))】\n第一问") && !initial.contains("【讨论 "), "CLI 首问带背景，不带定位码")
-  groups.select(rightRoom)
+  let archivedFile = base.appendingPathComponent("archived-threads")
+  if participant == .gpt {
+    let archived = (try? String(contentsOf: archivedFile, encoding: .utf8)) ?? ""
+    check(archived.contains(r.sessions[.gpt]!), "GPT 回答结束后自动归档，不在 Codex 侧栏展示")
+  }
+  groups.select(standbyRoom)
   check(waitUntil { groups.rooms[r.id] == nil }, "切走释放已完成对话")
   groups.open(r.id)
   check(waitUntil { groups.active?.id == r.id }, "切回已完成的对话")
@@ -624,8 +534,29 @@ for participant in Participant.allCases {
   resumed.input = "@" + participant.rawValue + " 继续"
   resumed.send()
   check(waitUntil { resumed.pending.isEmpty && resumed.discussion.lines.count == 4 }, "恢复原会话继续提问")
+  if participant == .gpt {
+    let archived = (try? String(contentsOf: archivedFile, encoding: .utf8)) ?? ""
+    check(archived.contains(resumed.sessions[.gpt]!), "GPT 续聊结束后再次自动归档")
+  }
   let continued = resumed.discussion.lines[2].addedAt!
   check(try String(contentsOf: targetFile, encoding: .utf8) == "【第 2 轮 · 我 · \(Question.timestamp(continued))】\n继续", "CLI 恢复后轮次连续，带本轮时间且不重复历史")
+}
+do {
+  let r = Room(independent: mockConfig)
+  groups.select(r)
+  let original = UUID().uuidString
+  r.sessions[.gpt] = original
+  let lock = base.appendingPathComponent("writer-busy")
+  try Data().write(to: lock)
+  defer { try? FileManager.default.removeItem(at: lock) }
+  r.input = "@GPT 锁定自动分支"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.discussion.lines.count == 2 }, "GPT 原对话被占用时默认自动分支并完成回复")
+  check(r.sessions[.gpt] != nil && r.sessions[.gpt] != original, "自动分支切换到新会话")
+  check(try String(contentsOf: base.appendingPathComponent("fork-parent"), encoding: .utf8) == original, "自动分支基于原会话创建")
+  check(r.notice.contains("自动转到新分支"), "自动分支后给出明确提示")
+  let archived = (try? String(contentsOf: base.appendingPathComponent("archived-threads"), encoding: .utf8)) ?? ""
+  check(archived.contains(r.sessions[.gpt]!), "自动分支的新会话结束后同样归档")
 }
 for model in Participant.allCases {
   for fork in [false, true] {
@@ -633,7 +564,7 @@ for model in Participant.allCases {
     groups.select(r)
     let original = UUID().uuidString
     r.sessions[model] = original
-    let lock = base.appendingPathComponent("writer-busy")
+    let lock = base.appendingPathComponent("resume-fail")
     let targetFile = base.appendingPathComponent(model.rawValue)
     let peerFile = base.appendingPathComponent(model.peer.rawValue)
     try Data().write(to: lock)
@@ -652,7 +583,7 @@ for model in Participant.allCases {
     r.retry(model, fork: fork)
     r.retry(model, fork: !fork)
     check(waitUntil { r.pending.isEmpty }, "仅恢复失败的一方")
-    check(r.discussion.lines.last?.setting == r.independent?.option(model).detail,
+    check(r.discussion.lines.last?.setting == r.independent.option(model).detail,
           "重试与分支均显示重新发送时的模型")
     check(r.sessions[model] != nil && (r.sessions[model] != original) == fork, "仅分支切换会话")
     check(try String(contentsOf: targetFile, encoding: .utf8) == q.body, "保留原轮次与发送时的共享设置")
@@ -661,18 +592,11 @@ for model in Participant.allCases {
     if fork {
       check(try String(contentsOf: base.appendingPathComponent("fork-parent"), encoding: .utf8) == original, "使用原会话创建分支")
       try FileManager.default.removeItem(at: lock)
-      check(GroupRecord(r)?.restored().sessions[model] == r.sessions[model], "后续使用新分支")
+      check(GroupRecord(r).restored().sessions[model] == r.sessions[model], "后续使用新分支")
     }
   }
 }
 do {
-  rightRoom.toggleSharing()
-  var reloadedPairs = PairStore(file: store.file)
-  try reloadedPairs.load()
-  let restoredPair = Room(reloadedPairs.fromCodex(pairTwo.thread)!, [])
-  check(!restoredPair.discussion.sharing && leftRoom.discussion.sharing, "配对设置分开保存")
-  check(GroupRecord(restoredPair) == nil, "配对设置不保存聊天")
-  rightRoom.toggleSharing()
   let r = Room(independent: mockConfig)
   groups.select(r)
   r.toggleSharing()
@@ -755,7 +679,7 @@ do {
   check(r.pasteAttachments(pasteboard) && r.attachments.count == 3, "截图粘贴")
   let image = r.attachments[2]
   check(imagePreview(image,pixels:32) != nil, "截图可解码")
-  check(GroupRecord(r)?.restored().attachments == r.attachments, "恢复未发附件")
+  check(GroupRecord(r).restored().attachments == r.attachments, "恢复未发附件")
   check(r.canSend && r.recipients.count == 2, "可仅发附件")
   r.input = "请看附件"
   try Data().write(to: releaseFile)
@@ -812,7 +736,7 @@ do {
     } else {
       check(waitUntil { r.pending.isEmpty } && r.discussion.lines.last?.text == "REPLY", "允许或拒绝后可继续")
     }
-    let saved = try JSONEncoder().encode(GroupRecord(r)!)
+    let saved = try JSONEncoder().encode(GroupRecord(r))
     check(!String(decoding: saved, as: UTF8.self).contains("python3"), "权限参数不存入聊天")
     groups.forget(r.id)
   }
@@ -858,7 +782,7 @@ do {
   let session = nextApproval(reject)
   r.respond(.gpt, session, [session.prompt.permission!.sessionChoice!])
   check(waitUntil { r.pending.isEmpty } && r.discussion.lines.count == 3, "双端审批后各自继续")
-  let saved = try JSONEncoder().encode(GroupRecord(r)!)
+  let saved = try JSONEncoder().encode(GroupRecord(r))
   check(!String(decoding: saved, as: UTF8.self).contains("gpt-only"), "命令内容不写入群聊")
   groups.forget(r.id)
   try FileManager.default.removeItem(at: releaseFile)
@@ -904,7 +828,7 @@ do {
     "Gemini 图片与文件仅来自本轮回复，不读思考和其他会话")
   check(rows.last?.answer(.gemini)?.text == "" && r.discussion.lines[0].files == nil,
     "无文字附件不串到用户问题")
-  let restored = GroupRecord(r)!.restored()
+  let restored = GroupRecord(r).restored()
   check(restored.discussion.lines.last?.files == r.discussion.lines.last?.files, "恢复后附件仍对应原回复")
   var files = ReplyFiles()
   files.gemini(["type": "image", "mimeType": "image/png", "data": "invalid"])
@@ -957,7 +881,7 @@ do {
   resumed.sessions = record.sessions
   resumed.input = record.draft
   resumed.followUps = [FollowUp(answer: g.id, model: .gpt, session: sessions[.gpt]!, due: .distantPast)]
-  try groups.storage.save(GroupRecord(resumed)!)
+  try groups.storage.save(GroupRecord(resumed))
   groups.forget(r.id)
   try FileManager.default.removeItem(at: releaseFile)
   groups.load()
@@ -1025,5 +949,93 @@ do {
   groups.forget(current.id)
   check(current.followUps.isEmpty && current.followUpTimer?.isValid != true, "删除会话同时取消跟进")
   try FileManager.default.removeItem(at: releaseFile)
+}
+do {
+  let idle = Room(independent: IndependentConfig(directory: testRoot, gpt: cliGPT[0], gemini: cliGemini[0]))
+  idle.input = "待改模型的对话"
+  groups.select(idle)
+  let other = Room(independent: IndependentConfig(directory: testRoot, gpt: cliGPT[0], gemini: cliGemini[0]))
+  other.input = "当前对话"
+  groups.select(other)
+  check(waitUntil { groups.rooms[idle.id] == nil }, "切换后后台对话从内存释放")
+  let before = try groups.config(for: idle.id)
+  check(before.gpt.key == cliGPT[0].key && before.gemini.key == cliGemini[0].key && groups.rooms[idle.id] == nil,
+    "读取未加载对话的模型设置不占用内存")
+  groups.updateModels(idle.id, gpt: cliGPT[1], gemini: cliGemini[1])
+  let after = try groups.config(for: idle.id)
+  check(after.gpt.key == cliGPT[1].key && after.gemini.key == cliGemini[1].key && groups.rooms[idle.id] == nil,
+    "修改未加载对话的模型设置直接落盘")
+  groups.open(idle.id)
+  check(waitUntil { groups.active?.id == idle.id }, "重新打开已改模型的对话")
+  check(groups.active?.independent.gpt.key == cliGPT[1].key && groups.active?.independent.gemini.key == cliGemini[1].key,
+    "打开后保留修改的模型与思考强度")
+  groups.updateModels(idle.id, gpt: cliGPT[0], gemini: nil)
+  check(groups.active?.independent.gpt.key == cliGPT[0].key && groups.active?.independent.gemini.key == cliGemini[1].key,
+    "已加载对话原地更新模型设置")
+  groups.forget(idle.id)
+  groups.forget(other.id)
+}
+do {
+  // 1. QuestionCollapse thresholds
+  check(!QuestionCollapse.shouldFold(200) && QuestionCollapse.shouldFold(320), "超长用户消息按高度触发折叠")
+  check(!QuestionCollapse.likelyLong("短消息")
+    && QuestionCollapse.likelyLong(String(repeating: "a", count: 300))
+    && QuestionCollapse.likelyLong(Array(repeating: "行", count: 10).joined(separator: "\n")),
+    "长文本或多行提问首帧即判定可折叠")
+
+  // 2. RecentFolders record/load/limit/legacy migration
+  let suite = "RelayFolders-\(UUID().uuidString)"
+  let defaults = UserDefaults(suiteName: suite)!
+  defer { defaults.removePersistentDomain(forName: suite) }
+  let dirA = testRoot.appendingPathComponent("folderA", isDirectory: true)
+  let dirB = testRoot.appendingPathComponent("folderB", isDirectory: true)
+  try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+  try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+  defaults.set(dirA, forKey: "freshFolder")
+  check(RecentFolders.load(defaults).map(\.path) == [dirA.standardizedFileURL.resolvingSymlinksInPath().path],
+    "兼容读取旧版单目录配置")
+  RecentFolders.record([dirB], in: defaults)
+  check(RecentFolders.load(defaults).map(\.lastPathComponent) == ["folderB", "folderA"],
+    "最近使用文件夹按最新顺序记录去重")
+
+  // 3. Interrupted turn restore + manual resend (both GPT and Gemini, no duplicate user bubble)
+  let interruptedRoom = Room(independent: IndependentConfig(directory: testRoot, gpt: cliGPT[0], gemini: cliGemini[0]))
+  interruptedRoom.discussion.sharing = false
+  let qs = interruptedRoom.discussion.begin([.gpt, .gemini], "原始问题", explicit: false)
+  let qLine = qs[0].line
+  interruptedRoom.discussion.accept(qs[1], reply: "Gemini 已先完成")
+  interruptedRoom.pending[.gpt] = Pending(question: qs[0], setting: cliGPT[0].detail)
+  let savedRecord = GroupRecord(interruptedRoom)
+  let restored = savedRecord.restored()
+  check(restored.interruptedTargets == [.gpt] && restored.notice.contains("GPT"),
+    "恢复中断对话时识别未回复方")
+  let reissued = restored.discussion.reissue([.gpt], for: qLine)
+  check(reissued.count == 1 && reissued[0].line.id == qLine.id && reissued[0].parallel
+    && !reissued[0].body.contains("群聊记录") && reissued[0].body.contains("原始问题"),
+    "重发沿用原问题轮次与隔离设置，不新增重复提问")
+
+  // Both sides interrupted: retry Gemini first, then GPT
+  try Data().write(to: releaseFile)
+  defer { try? FileManager.default.removeItem(at: releaseFile) }
+  let bothRoom = Room(independent: mockConfig)
+  let bothQs = bothRoom.discussion.begin([.gpt, .gemini], "两边同时被打断", explicit: false)
+  for q in bothQs { bothRoom.pending[q.target] = Pending(question: q, setting: cliGPT[0].detail) }
+  let restoredBoth = GroupRecord(bothRoom).restored()
+  check(restoredBoth.interruptedTargets == [.gpt, .gemini], "两边中断时同时保留 GPT 与 Gemini 重发项")
+  groups.select(restoredBoth)
+  let lineCountBefore = restoredBoth.discussion.lines.count
+  restoredBoth.resendInterrupted([.gemini])
+  check(restoredBoth.interruptedTargets == [.gpt] && restoredBoth.notice.contains("GPT")
+    && restoredBoth.discussion.lines.count == lineCountBefore,
+    "可单独重发 Gemini 且不复制用户消息")
+  check(waitUntil { restoredBoth.pending[.gemini] == nil }, "重发给 Gemini 顺利收到回复")
+  check(restoredBoth.discussion.lines.contains { $0.speaker == "Gemini" && $0.parallelID == bothQs[0].line.id },
+    "重发回复归属原提问轮次")
+  restoredBoth.resendInterrupted([.gpt])
+  check(restoredBoth.interruptedTargets.isEmpty && restoredBoth.notice.isEmpty, "全部重发后清空提示")
+  check(waitUntil { restoredBoth.pending[.gpt] == nil }, "重发给 GPT 顺利收到回复")
+  check(restoredBoth.discussion.lines.contains { $0.speaker == "GPT" && $0.parallelID == bothQs[0].line.id },
+    "GPT 重发回复归属同一提问轮次")
+  groups.forget(restoredBoth.id)
 }
 print("Relay passed \(count) checks")

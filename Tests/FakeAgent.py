@@ -41,13 +41,39 @@ for line in sys.stdin:
         result = {"agentCapabilities": {"sessionCapabilities": {"fork": {}}}}
     elif method == "model/list":
         result = {"data": [{"model": "gpt-test", "displayName": "GPT Test"}]}
+    elif method == "thread/archive":
+        arch = pathlib.Path("archived-threads")
+        ids = set(arch.read_text(encoding="utf-8").splitlines()) if arch.exists() else set()
+        ids.add(params["threadId"])
+        arch.write_text("\n".join(sorted(ids)) + "\n", encoding="utf-8")
+        result = {}
+    elif method == "thread/unarchive":
+        arch = pathlib.Path("archived-threads")
+        ids = set(arch.read_text(encoding="utf-8").splitlines()) if arch.exists() else set()
+        ids.discard(params["threadId"])
+        arch.write_text("\n".join(sorted(ids)) + ("\n" if ids else ""), encoding="utf-8")
+        result = {"thread": {"id": params["threadId"]}}
     elif method == "thread/resume":
-        sid = params["threadId"]
-        if pathlib.Path("writer-busy").exists():
-            emit(id=request["id"], error={"message": f"thread {sid} already has an active writer"})
+        target = params["threadId"]
+        arch = pathlib.Path("archived-threads")
+        if arch.exists() and target in arch.read_text(encoding="utf-8").splitlines():
+            emit(id=request["id"], error={"message": f"session {target} is archived. Run `codex unarchive {target}` to unarchive it first."})
             continue
+        if pathlib.Path("writer-busy").exists():
+            emit(id=request["id"], error={"message": f"thread {target} already has an active writer"})
+            continue
+        if pathlib.Path("resume-fail").exists():
+            emit(id=request["id"], error={"message": "session unavailable"})
+            continue
+        sid = target
         result = {"thread": {"id": sid}}
     elif method == "thread/fork":
+        arch = pathlib.Path("archived-threads")
+        if arch.exists() and params["threadId"] in arch.read_text(encoding="utf-8").splitlines():
+            emit(id=request["id"], error={"message": f"session {params['threadId']} is archived. Run `codex unarchive {params['threadId']}` to unarchive it first."})
+            continue
+        if params["threadId"] == sid:
+            sid = str(uuid.uuid4())
         assert params.get("deferGoalContinuation") and params["threadId"] != sid
         pathlib.Path("fork-parent").write_text(params["threadId"], encoding="utf-8")
         result = {"thread": {"id": sid}}
@@ -56,7 +82,7 @@ for line in sys.stdin:
         result = {"sessionId": sid}
     elif method == "session/resume":
         sid = params["sessionId"]
-        if pathlib.Path("writer-busy").exists():
+        if pathlib.Path("writer-busy").exists() or pathlib.Path("resume-fail").exists():
             emit(id=request["id"], error={"message": "session busy"})
             continue
         result = {"sessionId": sid}
@@ -64,17 +90,6 @@ for line in sys.stdin:
         result = {"thread": {"id": sid}}
     elif method == "session/new":
         result = {"sessionId": sid}
-    elif method == "thread/turns/list" and pathlib.Path("paired-question").exists():
-        prompt = pathlib.Path("paired-question").read_text(encoding="utf-8")
-        with pathlib.Path("paired-reads").open("a", encoding="utf-8") as log:
-            log.write(sid + "\n")
-        finished = pathlib.Path("release").exists()
-        result = {"data": [{"status": "completed" if finished else "inProgress", "items": [
-            {"type": "userMessage", "content": [{"text": prompt}]},
-            {"type": "agentMessage", "phase": "final_answer", "text": "PAIRED_REPLY"}
-        ]}]}
-    elif method == "thread/read":
-        result = {"thread": {"id": params["threadId"], "test": sid}}
     elif method == "turn/start":
         assert params["threadId"] == sid and params["model"] == gpt_model
         pathlib.Path("GPT.config").write_text(gpt_model + ":" + params.get("effort", ""), encoding="utf-8")

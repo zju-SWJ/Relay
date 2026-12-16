@@ -80,11 +80,9 @@ final class RPCConnection {
   }
 }
 
-// One local app-server per active GPT question. No polling process while idle.
+// Short-lived local app-server to query available Codex models.
 final class CodexReader {
   private var connection: RPCConnection?
-  private var paged = true
-  private var lastSearch = Date.distantPast
 
   private func request(_ method: String, _ params: JSON) throws -> JSON {
     let fresh = connection?.process.isRunning != true
@@ -111,33 +109,4 @@ final class CodexReader {
     let msg = try request("model/list", [:])
     return ModelOption.codex(msg["result"] as? JSON ?? [:])
   }
-  func info(_ thread: String, turns: Bool) throws -> JSON {
-    let msg = try request("thread/read", ["threadId": thread, "includeTurns": turns])
-    guard let result = msg["result"] as? JSON, let t = result["thread"] as? JSON,
-      t["id"] as? String == thread
-    else { throw Fail("无法读取 Codex 对话") }
-    return t
-  }
-  func reply(_ thread: String, question: Question, outputs: ([JSON]) -> Void, activity: (ActivityPhase) -> Void) throws -> String? {
-    if paged {
-      let msg = try request(
-        "thread/turns/list",
-        ["threadId": thread, "itemsView": "full", "sortDirection": "desc", "limit": 4])
-      if let result = msg["result"] as? JSON, let newest = result["data"] as? [JSON] {
-        let turns = Array(newest.reversed())
-        if turns.contains(where: { hasMarker($0, question) }) || !(result["nextCursor"] is String) {
-          return try codexReply(turns, question: question, outputs: outputs, activity: activity)
-        }
-        // A long queue or a late manual re-read can put this turn outside the last page.
-        if Date().timeIntervalSince(lastSearch) < 20 { return nil }
-        lastSearch = Date()
-      } else {
-        paged = false
-      }
-    }
-    return try codexReply(info(thread, turns: true)["turns"] as? [JSON] ?? [], question: question, outputs: outputs, activity: activity)
-  }
-}
-func codexInfo(_ thread: String, turns: Bool) throws -> JSON {
-  try CodexReader().info(thread, turns: turns)
 }

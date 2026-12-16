@@ -37,49 +37,12 @@ struct Chord: Codable, Equatable {
     else { return nil }
     return Chord(code, mods, label)
   }
-  func menuMatch(code: UInt32?, char: String, flags: Int) -> Bool {
-    var bits = flags & 8 == 0 ? cmdKey : 0
-    if flags & 4 != 0 { bits |= controlKey }
-    if flags & 2 != 0 { bits |= optionKey }
-    if flags & 1 != 0 { bits |= shiftKey }
-    guard mods == UInt32(bits) else { return false }
-    if let code, code != 0 || char.isEmpty { return key == code }
-    return !char.isEmpty && char.uppercased() == label
-  }
-}
-extension Chord {
-  static let standard = Chord(kVK_ANSI_R, controlKey | optionKey, "R")
-  static func load(_ defaults: UserDefaults = .standard) -> Chord {
-    if let data = defaults.data(forKey: "excerptShortcut"),
-      let value = try? JSONDecoder().decode(Chord.self, from: data)
-    {
-      return value
-    }
-    // Preserve a customized picker shortcut. Otherwise reuse the old primary shortcut.
-    if let data = defaults.data(forKey: "shortcuts"),
-      let old = try? JSONDecoder().decode([String: Chord].self, from: data)
-    {
-      if let history = old["history"],
-        history != Chord(kVK_ANSI_R, controlKey | optionKey | shiftKey, "R")
-      {
-        return history
-      }
-      if let primary = old["latest"] { return primary }
-    }
-    return .standard
-  }
-  func save(_ defaults: UserDefaults = .standard) throws {
-    defaults.set(try JSONEncoder().encode(self), forKey: "excerptShortcut")
-  }
-  func conflict(clients: [(String, String)] = [(codexID, "Codex"), (agID, "Antigravity")])
-    -> String?
-  {
+  func conflict() -> String? {
     let c = self
     var symbols: Unmanaged<CFArray>?
     guard CopySymbolicHotKeys(&symbols) == noErr, let list = symbols?.takeRetainedValue() as? [JSON]
     else { return "暂时无法核对系统快捷键。" }
 
-    if !clients.isEmpty, c == Chord(kVK_ANSI_L, cmdKey | optionKey, "L") { return "⌥⌘L 用于复制 Codex 对话链接。" }
     if list.contains(where: {
       ($0["kHISymbolicHotKeyEnabled"] as? Bool) == true
         && ($0["kHISymbolicHotKeyCode"] as? UInt32) == c.key
@@ -93,37 +56,20 @@ extension Chord {
       UInt32(kEventHotKeyExclusive), &test)
     guard err == noErr, let test else { return "无法注册 \(c.title)，可能已被其他应用占用。" }
     UnregisterEventHotKey(test)
-    for (id, name) in clients {
-      guard let client = NSRunningApplication.runningApplications(withBundleIdentifier: id).first,
-        let bar = attr(AXUIElementCreateApplication(client.processIdentifier), "AXMenuBar")
-      else { continue }
-      var problem: String?
-      _ = find(bar as! AX, 0) { item in
-        guard role(item) == "AXMenuItem" else { return false }
-        let flags = attr(item, "AXMenuItemCmdModifiers") as? Int ?? 0
-        let code = attr(item, "AXMenuItemCmdVirtualKey") as? UInt32
-        let char = str(item, "AXMenuItemCmdChar")
-        guard c.menuMatch(code: code, char: char, flags: flags)
-        else { return false }
-        problem = "\(c.title) 已用于 \(name) 的「\(str(item,"AXTitle"))」。"
-        return true
-      }
-      if let problem { return problem }
-    }
     return nil
   }
 }
 
 enum RelayAction: String, CaseIterable, Identifiable {
-  case newChat, search, sidebar, layout
+  case newChat, search, sidebar
   case previous, next, replyStart, latest
-  case quote, sharing, preview, forward
+  case quote, sharing, preview
 
   var id: Self { self }
   static let sections: [(String, [Self])] = [
-    ("对话", [.newChat, .search, .sidebar, .layout]),
+    ("对话", [.newChat, .search, .sidebar]),
     ("阅读", [.previous, .next, .replyStart, .latest]),
-    ("协作", [.quote, .sharing, .preview, .forward]),
+    ("协作", [.quote, .sharing, .preview]),
   ]
 
   var title: String {
@@ -131,7 +77,6 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .newChat: "新建对话"
     case .search: "搜索"
     case .sidebar: "显示或隐藏侧边栏"
-    case .layout: "切换左右和上下布局"
     case .previous: "上一问"
     case .next: "下一问"
     case .replyStart: "回到当前回答开头"
@@ -139,7 +84,6 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .quote: "引用选中文字"
     case .sharing: "切换共享"
     case .preview: "共享预览"
-    case .forward: "转发消息"
     }
   }
 
@@ -148,7 +92,6 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .newChat: Chord(kVK_ANSI_N, cmdKey, "N")
     case .search: Chord(kVK_ANSI_F, cmdKey, "F")
     case .sidebar: Chord(kVK_ANSI_S, controlKey | cmdKey, "S")
-    case .layout: Chord(kVK_ANSI_L, shiftKey | cmdKey, "L")
     case .previous: Chord(kVK_ANSI_LeftBracket, cmdKey, "[")
     case .next: Chord(kVK_ANSI_RightBracket, cmdKey, "]")
     case .replyStart: Chord(kVK_ANSI_LeftBracket, shiftKey | cmdKey, "[")
@@ -156,7 +99,6 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .quote: Chord(kVK_ANSI_R, shiftKey | cmdKey, "R")
     case .sharing: Chord(kVK_ANSI_G, controlKey | cmdKey, "G")
     case .preview: Chord(kVK_ANSI_P, shiftKey | cmdKey, "P")
-    case .forward: .standard
     }
   }
 }
@@ -197,30 +139,25 @@ struct ShortcutMap: Equatable {
     var result = Self()
     if let data = defaults.data(forKey: "workspaceShortcuts"),
       let saved = try? JSONDecoder().decode([String: Chord].self, from: data) {
-      for action in RelayAction.allCases where action != .forward {
+      for action in RelayAction.allCases {
         if let chord = saved[action.rawValue] { result[action] = chord }
       }
     }
-    result[.forward] = Chord.load(defaults)
     return result
   }
 
   func save(_ defaults: UserDefaults = .standard) throws {
-    var local = overrides
-    local[RelayAction.forward.rawValue] = nil
-    let data = try JSONEncoder().encode(local)
-    try self[.forward].save(defaults)
+    let data = try JSONEncoder().encode(overrides)
     defaults.set(data, forKey: "workspaceShortcuts")
   }
 
   func workspaceAction(for chord: Chord) -> RelayAction? {
-    RelayAction.allCases.first { $0 != .forward && self[$0] == chord }
+    RelayAction.allCases.first { self[$0] == chord }
   }
 
-  // Forwarding is registered only while a paired client is frontmost.
   func conflict(_ chord: Chord, for action: RelayAction) -> String? {
     if chord.reserved { return "\(chord.title) 是编辑或窗口快捷键，请换一个。" }
-    if action != .forward, let other = workspaceAction(for: chord), other != action {
+    if let other = workspaceAction(for: chord), other != action {
       return "\(chord.title) 已用于「\(other.title)」。"
     }
     return nil
@@ -266,8 +203,7 @@ final class KeySettings: ObservableObject {
     guard recording == nil else { return }
     for action in RelayAction.allCases where draft[action] != keyBindings[action] {
       let chord = draft[action]
-      if let problem = draft.conflict(chord, for: action)
-        ?? (action == .forward ? chord.conflict() : chord.conflict(clients: [])) {
+      if let problem = draft.conflict(chord, for: action) ?? chord.conflict() {
         warning = "「\(action.title)」\(problem)"
         return
       }
@@ -277,7 +213,6 @@ final class KeySettings: ObservableObject {
       return
     }
     keyBindings = draft
-    registeredOnce = false
     controls.rebuildMenu()
     installMainMenu()
     status(ready)
@@ -301,9 +236,6 @@ struct KeyPanel: View {
     let active = settings.recording == action
     return HStack(spacing: 8) {
       Text(action.title)
-      if action == .forward {
-        Text("Codex / Antigravity").font(.caption).foregroundStyle(.secondary)
-      }
       Spacer()
       Button { settings.record(active ? nil : action) } label: {
         Text(active ? "按下组合键…" : settings.draft[action].title)
@@ -324,7 +256,7 @@ struct KeyPanel: View {
             }
           }
         }.padding(.horizontal, 22).padding(.vertical, 14)
-      }.frame(height: min(486, (NSScreen.main?.visibleFrame.height ?? 720) - 158))
+      }.frame(height: min(424, (NSScreen.main?.visibleFrame.height ?? 720) - 158))
       Text(settings.warning.isEmpty
         ? (settings.recording == nil ? "点击右侧快捷键即可修改，保存后生效。" : "按下新的组合键，按 Esc 取消录制。")
         : settings.warning)

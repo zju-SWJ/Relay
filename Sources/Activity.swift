@@ -176,7 +176,7 @@ struct ReplyDetails: View {
   @State private var minutes = "60"
   private var scheduled: FollowUp? { room.followUps.first { $0.answer == line.id } }
   private var canSchedule: Bool {
-    guard room.independent != nil, let model = Participant(rawValue: line.speaker),
+    guard let model = Participant(rawValue: line.speaker),
       room.sessions[model] != nil, let id = line.questionID,
       room.pending[model]?.question.followUpTo != line.id else { return false }
     return room.discussion.lines.contains { $0.id == id && $0.turnNumber != nil }
@@ -313,20 +313,6 @@ struct LiveActivity: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var active: Bool { room.pending[model]?.token == slot.token }
-  private var canStop: Bool { room.independent != nil || !room.sending }
-
-  @ViewBuilder private var openGemini: some View {
-    if let pair = room.pair, model == .gemini {
-      Button {
-        guard active else { return }
-        controls.performAction(native: true) { try pair.openTargetAG(rootForAG()) }
-      } label: {
-        Image(systemName: "arrow.up.forward.app").frame(width: 24, height: 24)
-      }.buttonStyle(.plain).disabled(room.sending)
-        .help("打开配对的 Antigravity 对话，处理提问或审批")
-        .accessibilityLabel("打开配对的 Antigravity 对话")
-    }
-  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -352,12 +338,8 @@ struct LiveActivity: View {
                 .help("带上已有记录，在新分支发送原问题。后续消息留在分支中，工作文件夹不变。")
             }
           }
-          Button(room.independent == nil ? "跳过" : "关闭提示") { if active { room.skip(model) } }
-          openGemini
-          if room.independent == nil {
-            Button("重新读取") { if active { room.listen(model) } }.help("仅读取原回复，不重复发送")
-          }
-        }.buttonStyle(.link).disabled(room.sending)
+          Button("关闭提示") { if active { room.skip(model) } }
+        }.buttonStyle(.link)
       } else if let choice = slot.choice {
         Label(choice.prompt.permission == nil ? "等你选择" : "等你授权", systemImage: "hand.raised")
           .foregroundStyle(.secondary)
@@ -370,18 +352,15 @@ struct LiveActivity: View {
           TimelineView(.periodic(from: .now, by: 1)) { _ in
             Text(RunReport.time(slot.elapsed)).monospacedDigit()
           }
-          openGemini
-          if canStop {
-            Button {
-              guard active, room.pending[model]?.choice == nil else { return }
-              if room.independent == nil { room.pauseReading(model) } else { room.stopJob(model) }
-            } label: {
-              Image(systemName: room.independent == nil ? "pause.circle" : "stop.circle")
-                .font(.system(size: 16)).frame(width: 26, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-              .accessibilityLabel((room.independent == nil ? "暂停接收 " : "停止 ") + model.rawValue)
-              .help(room.independent == nil ? "暂停接收，原客户端继续运行" : "停止 " + model.rawValue + " 本轮回复")
-          }
+          Button {
+            guard active, room.pending[model]?.choice == nil else { return }
+            room.stopJob(model)
+          } label: {
+            Image(systemName: "stop.circle")
+              .font(.system(size: 16)).frame(width: 26, height: 26).contentShape(Rectangle())
+          }.buttonStyle(.plain)
+            .accessibilityLabel("停止 " + model.rawValue)
+            .help("停止 " + model.rawValue + " 本轮回复")
         }.foregroundStyle(.secondary)
       }
     }.font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading)

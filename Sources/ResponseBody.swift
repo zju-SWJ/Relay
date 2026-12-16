@@ -239,28 +239,41 @@ private struct ReplyTableLayout: Layout {
 
 private struct ReplyTable: StructuredText.TableStyle {
   @State private var width: CGFloat?
+  @State private var contentHeight: CGFloat?
 
   func makeBody(configuration: Configuration) -> some View {
     // Textual's Overflow isolates selection. Keep cells in the surrounding
     // paragraph selection so a drag across the table also copies its rows.
     ScrollView(.horizontal) {
-      ReplyTableLayout(width: width) {
-        configuration.label
-          .textual.tableOverlay { layout in
-            Canvas { context, _ in
-              for i in layout.rowIndices {
-                let row = layout.rowBounds(i)
-                let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
-                context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
+      ZStack(alignment: .topLeading) {
+        // Keep the horizontal ScrollView height in sync when wrapping changes row heights.
+        Color.clear.frame(width: 0, height: contentHeight)
+        ReplyTableLayout(width: width) {
+          configuration.label
+            .padding(.bottom, 1)
+            .textual.tableOverlay { layout in
+              Canvas { context, _ in
+                for i in layout.rowIndices {
+                  let row = layout.rowBounds(i)
+                  let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
+                  context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
+                }
               }
             }
-          }
-          .fixedSize(horizontal: false, vertical: true)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { _, new in
+          if new > 0, abs((contentHeight ?? 0) - new) > 0.5 { contentHeight = new }
+        }
       }
     }
+    .frame(height: contentHeight)
     .fixedSize(horizontal: false, vertical: true)
     .defaultScrollAnchor(.center, for: .alignment)
-    .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.width }) { _, new in width = new }
+    .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.width }) { _, new in
+      if new > 0, abs((width ?? 0) - new) > 0.5 { width = new }
+    }
     .textual.tableCellSpacing(horizontal: 1, vertical: 1)
     .textual.blockSpacing(.fontScaled(top: 1, bottom: 1))
   }
@@ -328,15 +341,13 @@ private struct SelectionSync: ViewModifier {
   }
 }
 
-// Split a Markdown reply into top-level structural blocks (keeping fenced code,
-// display math, tables and contiguous lists intact) and keep the leading blocks
-// so a much taller side-by-side reply approximates the shorter peer.
-struct CollapsedReply: Equatable {
-  let head: String
-  let hiddenCount: Int
-}
+enum StreamingMarkdown {
+  struct Parts: Equatable {
+    let stable: [String]
+    let tail: String
+    let openFence: Bool
+  }
 
-enum ReplyCollapse {
   private static func isHeading(_ trimmed: Substring) -> Bool {
     let hashes = trimmed.prefix { $0 == "#" }.count
     guard (1...6).contains(hashes) else { return false }
@@ -344,22 +355,18 @@ enum ReplyCollapse {
     return rest.first == " " || rest.first == "\t"
   }
 
-  private static func isRule(_ trimmed: Substring) -> Bool {
-    let compact = trimmed.filter { $0 != " " && $0 != "\t" }
-    guard compact.count >= 3, let c = compact.first, c == "-" || c == "*" || c == "_" else { return false }
-    return compact.allSatisfy { $0 == c }
-  }
-
-  static func blocks(_ input: String, limit: Int? = nil) -> [String] {
-    var result = [String]()
+  // Commit completed Markdown/math/code blocks as soon as their delimiter closes so
+  // streaming previews render formulas and rich text live without re-parsing earlier blocks.
+  static func split(_ input: String) -> Parts {
+    var stable = [String]()
     var current = [Substring]()
     var fence: (char: Character, count: Int)? = nil
     var mathFence: String? = nil
 
-    func flush() {
+    func flushStable() {
       guard !current.isEmpty else { return }
       let text = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-      if !text.isEmpty { result.append(text) }
+      if !text.isEmpty { stable.append(text) }
       current.removeAll(keepingCapacity: true)
     }
     func fencePrefix(_ trimmed: Substring) -> (Character, Int)? {
@@ -370,19 +377,20 @@ enum ReplyCollapse {
 
     var index = input.startIndex
     while index < input.endIndex {
-      if let limit, result.count >= limit { return Array(result.prefix(limit)) }
       let newline = input[index...].firstIndex(where: \.isNewline)
+      let hasNewline = newline != nil
       let line = input[index..<(newline ?? input.endIndex)]
       index = newline.map { input.index(after: $0) } ?? input.endIndex
       let trimmed = line.drop { $0 == " " || $0 == "\t" }
       let stripped = trimmed.trimmingCharacters(in: .whitespaces)
+
       if let open = fence {
         current.append(line)
-        if let close = fencePrefix(trimmed), close.0 == open.char, close.1 >= open.count,
+        if hasNewline, let close = fencePrefix(trimmed), close.0 == open.char, close.1 >= open.count,
           trimmed.dropFirst(close.1).allSatisfy({ $0 == " " || $0 == "\t" })
         {
           fence = nil
-          flush()
+          flushStable()
         }
         continue
       }
@@ -390,28 +398,28 @@ enum ReplyCollapse {
         current.append(line)
         if stripped == closeToken || stripped.hasSuffix(closeToken) {
           mathFence = nil
-          flush()
+          flushStable()
         }
         continue
       }
       if stripped.isEmpty {
-        flush()
+        flushStable()
         continue
       }
       if let open = fencePrefix(trimmed) {
-        flush()
+        flushStable()
         fence = open
         current.append(line)
         continue
       }
       if stripped == "$$" || (stripped.hasPrefix("$$") && !stripped.dropFirst(2).contains("$$")) {
-        flush()
+        flushStable()
         mathFence = "$$"
         current.append(line)
         continue
       }
       if stripped == "\\[" || (stripped.hasPrefix("\\[") && !stripped.contains("\\]")) {
-        flush()
+        flushStable()
         mathFence = "\\]"
         current.append(line)
         continue
@@ -419,98 +427,44 @@ enum ReplyCollapse {
       if (stripped.hasPrefix("$$") && stripped.hasSuffix("$$") && stripped.count > 4)
         || (stripped.hasPrefix("\\[") && stripped.hasSuffix("\\]") && stripped.count > 4)
       {
-        flush()
-        result.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        flushStable()
+        if hasNewline {
+          stable.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+          current.append(line)
+        }
         continue
       }
-      if !current.isEmpty && (isHeading(trimmed) || isRule(trimmed)) {
-        flush()
+      if isHeading(trimmed) {
+        flushStable()
+        current.append(line)
+        if hasNewline { flushStable() }
+        continue
       }
       current.append(line)
-      if isHeading(trimmed) || isRule(trimmed) {
-        flush()
-      }
     }
-    flush()
-    if let limit, result.count > limit { return Array(result.prefix(limit)) }
-    return result
-  }
-
-  static func canCollapse(_ input: String) -> Bool {
-    blocks(input, limit: 2).count >= 2
-  }
-
-  private static func weight(_ block: String) -> CGFloat {
-    let lines = block.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-    var units: CGFloat = 0.85
-    for line in lines {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") {
-        units += 2.2
-        continue
-      }
-      var chars: CGFloat = 0
-      for scalar in trimmed.unicodeScalars {
-        chars += scalar.isASCII ? 0.55 : 1.0
-      }
-      let visualLines = max(1, ceil(chars / 26))
-      let scale: CGFloat = trimmed.hasPrefix("#") ? 1.4 : 1.0
-      units += visualLines * scale
-    }
-    return units
-  }
-
-  static func make(
-    text: String, longHeight: CGFloat, shortHeight: CGFloat, dividerHeight: CGFloat = 42
-  ) -> CollapsedReply? {
-    let parts = blocks(text)
-    guard parts.count >= 2, longHeight > shortHeight + dividerHeight else { return nil }
-    let weights = parts.map(weight)
-    let totalWeight = weights.reduce(0, +)
-    guard totalWeight > 0 else { return nil }
-    let heights = weights.map { longHeight * ($0 / totalWeight) }
-
-    // Keep blocks from the beginning until the visible prefix approximates the shorter peer,
-    // folding the remaining trailing blocks.
-    let target = max(shortHeight, 120)
-    var keep = 1
-    var headHeight = heights[0]
-    while keep < parts.count - 1 {
-      let current = headHeight + dividerHeight
-      if current >= target { break }
-      let nextHeight = current + heights[keep]
-      if nextHeight > target && (nextHeight - target) > (target - current) {
-        break
-      }
-      headHeight += heights[keep]
-      keep += 1
-    }
-    // Avoid leaving a standalone heading or horizontal rule dangling right above the fold.
-    while keep > 1 {
-      let last = parts[keep - 1]
-      let trimmed = last.drop { $0 == " " || $0 == "\t" }
-      guard !last.contains("\n"), isHeading(trimmed) || isRule(trimmed) else { break }
-      keep -= 1
-    }
-    let hiddenCount = parts.count - keep
-    guard hiddenCount > 0 else { return nil }
-    return CollapsedReply(
-      head: parts[0..<keep].joined(separator: "\n\n"),
-      hiddenCount: hiddenCount
-    )
+    let tail = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return Parts(stable: stable, tail: tail, openFence: fence != nil || mathFence != nil)
   }
 }
 
 struct ResponseBody: View, Equatable {
   let text: String
   var sourceID: UUID? = nil
+  var streaming = false
+  var cache = true
+
   var body: some View {
-    let parts = ReplyMarkdown.cached(text)
+    let parts = cache ? ReplyMarkdown.cached(text) : ReplyMarkdown(text).parts
     VStack(alignment: .leading, spacing: 14) {
       ForEach(parts.indices, id: \.self) { i in
         switch parts[i] {
         case let .markdown(markup, parser):
-          StructuredText(markup, parser: parser).modifier(SelectionSync()).id(text)
+          if streaming {
+            StructuredText(markup, parser: parser)
+          } else {
+            StructuredText(markup, parser: parser).modifier(SelectionSync()).id(text)
+          }
         case let .display(raw, formula):
           Overflow { state in
             formula.template.frame(minWidth: state.containerWidth).accessibilityLabel(raw)
