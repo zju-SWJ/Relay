@@ -183,6 +183,48 @@ do {
   check(shortHeight < 200 && tallHeight - shortHeight > 250, "较矮一栏的块级公式不被另一栏高度拉伸")
 }
 do {
+  final class ReplySlot: ObservableObject { @Published var reply: String? }
+  struct DynamicReplyHost: View {
+    @ObservedObject var slot: ReplySlot
+    var body: some View {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 10) {
+          if let text = slot.reply {
+            ResponseBody(text: text)
+          } else {
+            Text("正在回复…")
+          }
+        }.padding(40)
+      }.frame(width: 600, height: 500)
+    }
+  }
+  let slot = ReplySlot()
+  let panel = RelayWindow(title: "动态插入选区同步")
+  let host = NSHostingView(rootView: DynamicReplyHost(slot: slot))
+  panel.contentView = host
+  panel.alphaValue = 0
+  panel.setContentSize(NSSize(width: 600, height: 500))
+  panel.orderFront(nil)
+  defer { panel.orderOut(nil) }
+  _ = waitUntil { host.bounds.width == 600 }
+  RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+  slot.reply = "## 结论\n\n刚生成好的回答正文，无需移动或缩放窗口即可立刻选中复制。\n\n1. 第一条\n2. 第二条"
+  func interactionView(in root: NSView) -> NSView? {
+    if String(reflecting: type(of: root)) == "Textual.NSTextInteractionView" { return root }
+    for sub in root.subviews { if let found = interactionView(in: sub) { return found } }
+    return nil
+  }
+  var copied: String?
+  check(waitUntil {
+    guard let view = interactionView(in: host) else { return false }
+    _ = NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: view, from: nil)
+    copied = copiedSelection(on: .general) {
+      NSApp.sendAction(#selector(NSText.copy(_:)), to: view, from: nil)
+    }
+    return copied?.contains("刚生成好的回答正文") == true
+  }, "刚生成并动态插入的回答无需拖动窗口即可立即选中复制")
+}
+do {
   let room = Room(independent: mockConfig)
   let panel = RelayWindow(title: "选区引用")
   let line = DiscussionLine("GPT", "这段文字是回答")

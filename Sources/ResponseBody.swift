@@ -280,6 +280,37 @@ struct ReplySource: NSViewRepresentable {
   }
 }
 
+// Textual's TextSelectionInteraction can miss the final non-empty Text.LayoutKey
+// pass when a StructuredText mounts inside an already-sized ScrollView. A single
+// sub-pixel layout nudge forces its GeometryReader to flush the real layouts.
+private struct SelectionSync: ViewModifier {
+  private final class Tracker {
+    var layouts: [Text.Layout] = []
+    var pending: DispatchWorkItem?
+  }
+  @State private var settled = false
+  @State private var tracker = Tracker()
+
+  func body(content: Content) -> some View {
+    content
+      .padding(.top, settled ? 0 : 0.01)
+      .backgroundPreferenceValue(Text.LayoutKey.self) { value in
+        let layouts = value.map(\.layout)
+        if layouts.contains(where: { !$0.isEmpty }) && layouts != tracker.layouts {
+          let _ = {
+            tracker.layouts = layouts
+            tracker.pending?.cancel()
+            let work = DispatchWorkItem { settled.toggle() }
+            tracker.pending = work
+            DispatchQueue.main.async(execute: work)
+          }()
+        }
+        Color.clear
+      }
+      .onDisappear { tracker.pending?.cancel() }
+  }
+}
+
 struct ResponseBody: View, Equatable {
   let text: String
   var sourceID: UUID? = nil
@@ -289,7 +320,7 @@ struct ResponseBody: View, Equatable {
       ForEach(parts.indices, id: \.self) { i in
         switch parts[i] {
         case let .markdown(markup, parser):
-          StructuredText(markup, parser: parser).id(text)
+          StructuredText(markup, parser: parser).modifier(SelectionSync()).id(text)
         case let .display(raw, formula):
           Overflow { state in
             formula.template.frame(minWidth: state.containerWidth).accessibilityLabel(raw)
