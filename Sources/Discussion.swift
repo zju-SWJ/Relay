@@ -741,13 +741,14 @@ struct MentionQuery: Equatable {
     let explicit = explicitRecipients
     return explicit.isEmpty && (!parsed.body.isEmpty || !attachments.isEmpty || !draftQuotes.isEmpty) ? Set(Participant.allCases) : explicit
   }
-  // Toggle a single explicit @mention while preserving the rest of the draft.
-  func toggleRecipient(_ model: Participant) {
-    if suggestion != nil {
-      complete(model)
+  // Set an explicit single @mention (or nil for all) while preserving the rest of the draft.
+  func setRecipient(_ target: Participant?) {
+    if let target, suggestion != nil {
+      complete(target)
       focusDraft = true
       return
     }
+    suggestion = nil
     var remaining = input[...]
     while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
     while remaining.first == "@" || remaining.first == "＠" {
@@ -763,10 +764,12 @@ struct MentionQuery: Equatable {
       while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
     }
     let body = String(remaining)
-    if explicitRecipients == [model] {
+    if let target {
+      if explicitRecipients != [target] {
+        input = "@" + target.rawValue + " " + body
+      }
+    } else if !explicitRecipients.isEmpty {
       input = body
-    } else {
-      input = "@" + model.rawValue + " " + body
     }
     focusDraft = true
   }
