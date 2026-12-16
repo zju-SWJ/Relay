@@ -239,15 +239,22 @@ private struct ReplyTableLayout: Layout {
 
 private struct ReplyTable: StructuredText.TableStyle {
   @State private var width: CGFloat?
-  @State private var contentHeight: CGFloat?
+  @State private var contentSize: CGSize?
+
+  private var overflows: Bool {
+    guard let width, let contentWidth = contentSize?.width else { return false }
+    return contentWidth > width + 1
+  }
 
   func makeBody(configuration: Configuration) -> some View {
     // Textual's Overflow isolates selection. Keep cells in the surrounding
     // paragraph selection so a drag across the table also copies its rows.
+    // Disable horizontal scrolling when the table fits so macOS trackpad gestures
+    // pass straight through to the outer transcript scroll view.
     ScrollView(.horizontal) {
       ZStack(alignment: .topLeading) {
         // Keep the horizontal ScrollView height in sync when wrapping changes row heights.
-        Color.clear.frame(width: 0, height: contentHeight)
+        Color.clear.frame(width: 0, height: contentSize?.height)
         ReplyTableLayout(width: width) {
           configuration.label
             .padding(.bottom, 1)
@@ -263,12 +270,18 @@ private struct ReplyTable: StructuredText.TableStyle {
             .fixedSize(horizontal: false, vertical: true)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self, of: \.size.height) { _, new in
-          if new > 0, abs((contentHeight ?? 0) - new) > 0.5 { contentHeight = new }
+        .onGeometryChange(for: CGSize.self, of: \.size) { _, new in
+          guard new.height > 0 else { return }
+          if contentSize == nil || abs((contentSize?.height ?? 0) - new.height) > 0.5
+            || abs((contentSize?.width ?? 0) - new.width) > 0.5
+          {
+            contentSize = new
+          }
         }
       }
     }
-    .frame(height: contentHeight)
+    .scrollDisabled(!overflows)
+    .frame(height: contentSize?.height)
     .fixedSize(horizontal: false, vertical: true)
     .defaultScrollAnchor(.center, for: .alignment)
     .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.width }) { _, new in

@@ -1078,4 +1078,20 @@ do {
   check(tracker.target == 120, "清除离开视口的回答后回退到剩余项")
   tracker.update(firstRow, value: nil)
   check(tracker.target == nil, "全部离开后隐藏返回开头按钮")
+
+  let scrollState = TranscriptScrollState()
+  let replyA = UUID()
+  let replyB = UUID()
+  scrollState.registerReply(replyA, frame: CGRect(x: 0, y: 100, width: 600, height: 500))
+  scrollState.registerReply(replyB, frame: CGRect(x: 0, y: 650, width: 600, height: 500))
+  scrollState.updateVisibleTop(180)
+  check(scrollState.replyStart.target == 100, "静态帧缓存按当前滚动偏移计算回答起点")
+  scrollState.updateVisibleTop(720)
+  check(scrollState.replyStart.target == 650, "滚动进入下一条回答后切换起点")
+  scrollState.updateVisibleTop(0)
+  check(scrollState.replyStart.target == nil, "滚回顶部后隐藏回答起点按钮")
+  let rowID = ResponseGroup.ID.message(replyA)
+  scrollState.rowFrames[rowID] = CGRect(x: 0, y: 200, width: 600, height: 300)
+  check(scrollState.readingPosition(at: 250) == ReadingPosition(row: rowID, offset: 50),
+    "滚动停止时从静态帧计算阅读位置")
 }

@@ -296,12 +296,19 @@ extension EnvironmentValues {
 }
 
 private struct MessageHover: ViewModifier {
+  @Environment(\.transcriptScrollState) private var scrollState
   @State private var state = MessageHoverState()
 
   func body(content: Content) -> some View {
     content.environment(\.messageHover, state)
       .contentShape(Rectangle())
-      .onHover { state.hovered = $0 }
+      .onHover { inside in
+        if scrollState?.scrolling == true {
+          if state.hovered { state.hovered = false }
+          return
+        }
+        state.hovered = inside
+      }
   }
 }
 
@@ -428,6 +435,23 @@ enum QuestionCollapse {
   }
 }
 
+private struct FoldFadeMask: ViewModifier {
+  let active: Bool
+  func body(content: Content) -> some View {
+    if active {
+      content.mask {
+        VStack(spacing: 0) {
+          Color.black
+          LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+            .frame(height: 44)
+        }
+      }
+    } else {
+      content
+    }
+  }
+}
+
 private struct QuestionRow: View {
   let room: Room
   let line: DiscussionLine
@@ -448,17 +472,7 @@ private struct QuestionRow: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
         .frame(maxHeight: folded ? QuestionCollapse.previewHeight : nil, alignment: .top)
         .clipped()
-        .mask {
-          if folded {
-            VStack(spacing: 0) {
-              Color.black
-              LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                .frame(height: 44)
-            }
-          } else {
-            Color.black
-          }
-        }
+        .modifier(FoldFadeMask(active: folded))
       if foldable {
         Button {
           expanded.toggle()
@@ -813,9 +827,11 @@ extension ScrollGeometry {
 
 // AppKit can finish reflowing the document after SwiftUI applies its bottom anchor.
 private struct BottomAnchor: NSViewRepresentable {
-  let enabled: Bool
+  let scrollState: TranscriptScrollState
+  let bottomInset: CGFloat
   final class Anchor: NSView {
-    var enabled = false
+    var scrollState: TranscriptScrollState?
+    var lastInset: CGFloat = 0
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       let center = NotificationCenter.default
@@ -831,10 +847,10 @@ private struct BottomAnchor: NSViewRepresentable {
       if changed { followBottom() }
     }
     @objc private func clipResized(_ notification: Notification) { followBottom() }
-    private func followBottom() {
-      guard enabled else { return }
+    func followBottom() {
+      guard scrollState?.shouldFollowBottom == true else { return }
       DispatchQueue.main.async { [weak self] in
-        guard let self, enabled, let scroll = enclosingScrollView,
+        guard let self, scrollState?.shouldFollowBottom == true, let scroll = enclosingScrollView,
           let document = scroll.documentView, document.isFlipped else { return }
         let clip = scroll.contentView
         let bottom = document.bounds.maxY + scroll.contentInsets.bottom - clip.bounds.height
@@ -845,8 +861,19 @@ private struct BottomAnchor: NSViewRepresentable {
       }
     }
   }
-  func makeNSView(context: Context) -> Anchor { Anchor() }
-  func updateNSView(_ view: Anchor, context: Context) { view.enabled = enabled }
+  func makeNSView(context: Context) -> Anchor {
+    let view = Anchor()
+    view.scrollState = scrollState
+    view.lastInset = bottomInset
+    return view
+  }
+  func updateNSView(_ view: Anchor, context: Context) {
+    view.scrollState = scrollState
+    if abs(view.lastInset - bottomInset) > 0.5 {
+      view.lastInset = bottomInset
+      view.followBottom()
+    }
+  }
 }
 
 // Only the answer crossing the top edge can offer a jump. Its content-space
@@ -873,34 +900,106 @@ enum ReplyStart {
     let next = active.values.max()
     if target != next { target = next }
   }
+
+  func setTarget(_ next: CGFloat?) {
+    if target != next { target = next }
+  }
+}
+
+// Keep transient scroll state and static content-space frames out of TranscriptRows.body
+// so trackpad flicks never trigger full-transcript SwiftUI diffs or per-row geometry queries.
+@Observable final class TranscriptScrollState {
+  @ObservationIgnored var scrolling = false
+  @ObservationIgnored var visibleMinY: CGFloat = 0
+  @ObservationIgnored var rowFrames = [ResponseGroup.ID: CGRect]()
+  @ObservationIgnored private var replyFrames = [UUID: CGRect]()
+  private(set) var following = true
+  let replyStart = ReplyStartTracker()
+
+  var shouldFollowBottom: Bool { following && !scrolling }
+
+  func setFollowing(_ value: Bool) {
+    if following != value { following = value }
+  }
+
+  func registerReply(_ id: UUID, frame: CGRect) {
+    if replyFrames[id] == frame { return }
+    replyFrames[id] = frame
+    recomputeReplyStart()
+  }
+
+  func unregisterReply(_ id: UUID) {
+    guard replyFrames.removeValue(forKey: id) != nil else { return }
+    recomputeReplyStart()
+  }
+
+  func updateVisibleTop(_ minY: CGFloat) {
+    visibleMinY = minY
+    recomputeReplyStart()
+  }
+
+  private func recomputeReplyStart() {
+    var best: CGFloat?
+    for frame in replyFrames.values {
+      let top = visibleMinY - frame.minY
+      if ReplyStart.canJump(height: frame.height, visibleTop: top) {
+        let origin = frame.minY.rounded()
+        if best == nil || origin > best! { best = origin }
+      }
+    }
+    replyStart.setTarget(best)
+  }
+
+  func readingPosition(at minY: CGFloat) -> ReadingPosition? {
+    var match: (id: ResponseGroup.ID, minY: CGFloat, offset: CGFloat)?
+    for (id, frame) in rowFrames {
+      let top = minY - frame.minY
+      guard top >= -24 && top < frame.height - 24 else { continue }
+      if match == nil || frame.minY > match!.minY {
+        match = (id, frame.minY, top.rounded())
+      }
+    }
+    return match.map { ReadingPosition(row: $0.id, offset: $0.offset) }
+  }
 }
 
 extension EnvironmentValues {
-  @Entry var replyStartTracker: ReplyStartTracker? = nil
+  @Entry var transcriptScrollState: TranscriptScrollState? = nil
 }
 
 private struct TrackReplyStart: ViewModifier {
-  @Environment(\.replyStartTracker) private var tracker
+  @Environment(\.transcriptScrollState) private var scrollState
   @State private var id = UUID()
 
   func body(content: Content) -> some View {
     content
-      .onGeometryChange(for: CGFloat?.self) { proxy in
-        let top = proxy.bounds(of: .scrollView)?.minY ?? 0
-        return ReplyStart.canJump(height: proxy.size.height, visibleTop: top)
-          ? proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded() : nil
-      } action: { value in
-        tracker?.update(id, value: value)
+      .onGeometryChange(for: CGRect.self) { proxy in
+        proxy.frame(in: .named(TranscriptSpace.content)).integral
+      } action: { frame in
+        scrollState?.registerReply(id, frame: frame)
       }
       .onDisappear {
-        tracker?.update(id, value: nil)
+        scrollState?.unregisterReply(id)
       }
   }
 }
 
+private struct TranscriptBottomFade: View {
+  let scrollState: TranscriptScrollState
+  let bottomInset: CGFloat
+
+  var body: some View {
+    if !scrollState.following {
+      let paper = Color(nsColor: .textBackgroundColor)
+      LinearGradient(colors: [paper.opacity(0), paper], startPoint: .top, endPoint: .bottom)
+        .frame(height: 36).padding(.bottom, bottomInset)
+        .modifier(TranscriptScrollerInset()).allowsHitTesting(false)
+    }
+  }
+}
+
 private struct TranscriptJumpButtons: View {
-  let tracker: ReplyStartTracker
-  let following: Bool
+  let scrollState: TranscriptScrollState
   let bottomInset: CGFloat
   let jumpToReply: (CGFloat) -> Void
   let latest: () -> Void
@@ -915,10 +1014,10 @@ private struct TranscriptJumpButtons: View {
 
   var body: some View {
     VStack(spacing: 6) {
-      if let start = tracker.target {
+      if let start = scrollState.replyStart.target {
         jumpButton("arrow.up", "回到本条回答开头") { jumpToReply(start) }
       }
-      if !following {
+      if !scrollState.following {
         jumpButton("arrow.down", "回到最新消息", action: latest)
       }
     }.padding(.bottom, bottomInset + 8).modifier(TranscriptScrollerInset())
@@ -930,16 +1029,16 @@ private struct TranscriptRows: View {
   let composerHeight: CGFloat
   let rows: [ResponseGroup]
   @State private var position = ScrollPosition(idType: ResponseGroup.ID.self)
-  @State private var following = true
-  @State private var scrolling = false
+  @State private var scrollState = TranscriptScrollState()
   @State private var historyStart: Int?
   @State private var searchEnd: Int?
-  private enum RowLocation: Equatable {
-    case restore(CGFloat), remember(CGFloat)
-  }
   @State private var restoring: ReadingPosition?
   @State private var steppedTo: UUID?
-  @State private var replyStart = ReplyStartTracker()
+  private struct ScrollSample: Equatable {
+    let bucket: Int
+    let atTop: Bool
+    let atEnd: Bool
+  }
   private var updateHeight: CGFloat { room.discussion.unreadFollowUps?.first == nil ? 0 : 24 }
   private var bottomInset: CGFloat { composerHeight + updateHeight }
 
@@ -1013,18 +1112,20 @@ private struct TranscriptRows: View {
   }
   private func earlier(_ start: Int) {
     guard start > 0, start < rows.count else { return }
-    following = false
+    scrollState.setFollowing(false)
     historyStart = ResponseGroup.pageStart(rows, before: start)
     position.scrollTo(id: rows[start].id, anchor: .top)
   }
   private func jumpToReply(_ start: CGFloat) {
-    following = false
+    scrollState.setFollowing(false)
     position.scrollTo(y: max(0, start - 12))
   }
 
   private func latest() {
     steppedTo = nil
-    following = true
+    restoring = nil
+    room.readingPosition = nil
+    scrollState.setFollowing(true)
     if searchEnd != nil {
       searchEnd = nil
       historyStart = ResponseGroup.pageStart(rows, before: rows.count)
@@ -1033,7 +1134,7 @@ private struct TranscriptRows: View {
   }
 
   private func showPage(at index: Int) {
-    following = false
+    scrollState.setFollowing(false)
     let next = ResponseGroup.pageEnd(rows, from: index)
     searchEnd = next < rows.count ? next : nil
     historyStart = max(0, index - 1)
@@ -1061,29 +1162,21 @@ private struct TranscriptRows: View {
         }
         ForEach(rows[min(start, end)..<end]) { group in
           rowView(group)
-            .onGeometryChange(for: RowLocation?.self) { proxy in
-              guard !following, !scrolling || restoring != nil,
-                let top = proxy.bounds(of: .scrollView)?.minY else { return nil }
-              if let restoring {
-                guard restoring.row == group.id, composerHeight > 0 else { return nil }
-                // Earlier rows can still be reflowing. Keep the anchor until it lands.
-                let offset = min(restoring.offset, max(0, proxy.size.height - 24))
-                if abs(top - offset) > 0.5 {
-                  return .restore(proxy.frame(in: .named(TranscriptSpace.content)).minY + offset)
+            .onGeometryChange(for: CGRect.self) { proxy in
+              proxy.frame(in: .named(TranscriptSpace.content)).integral
+            } action: { frame in
+              scrollState.rowFrames[group.id] = frame
+              if let place = restoring, place.row == group.id, composerHeight > 0 {
+                let offset = min(place.offset, max(0, frame.height - 24))
+                let targetY = max(0, frame.minY + offset)
+                if abs(scrollState.visibleMinY - targetY) > 1 {
+                  position.scrollTo(y: targetY)
+                } else {
+                  restoring = nil
                 }
-              } else if top < -24 || top >= proxy.size.height - 24 { return nil }
-              return .remember(top.rounded())
-            } action: { location in
-              guard !following, let location else { return }
-              switch location {
-              case .restore(let y):
-                if restoring?.row == group.id { position.scrollTo(y: max(0, y)) }
-              case .remember(let offset):
-                if restoring != nil { restoring = nil }
-                let next = ReadingPosition(row: group.id, offset: offset)
-                if room.readingPosition != next { room.readingPosition = next }
               }
             }
+            .onDisappear { scrollState.rowFrames.removeValue(forKey: group.id) }
             .id(group.id)
         }
         if end < rows.count {
@@ -1098,13 +1191,14 @@ private struct TranscriptRows: View {
         .padding(.top, 24).padding(.bottom, 16)
         .frame(maxWidth: .infinity)
         .coordinateSpace(name: TranscriptSpace.content)
-        .environment(\.replyStartTracker, replyStart)
-        .background { BottomAnchor(enabled: following && !scrolling).allowsHitTesting(false) }
+        .environment(\.transcriptScrollState, scrollState)
+        .background {
+          BottomAnchor(scrollState: scrollState, bottomInset: bottomInset).allowsHitTesting(false)
+        }
     }
       // Reserve room for the composer without shortening the native scroller.
       .contentMargins(.bottom, bottomInset, for: .scrollContent)
       .defaultScrollAnchor(.bottom, for: .initialOffset)
-      .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
       .scrollPosition($position)
       .onAppear {
         guard historyStart == nil else { return }
@@ -1115,11 +1209,8 @@ private struct TranscriptRows: View {
           showPage(at: index)
         }
       }
-      .onChange(of: following) { _, enabled in
-        if enabled { restoring = nil; room.readingPosition = nil }
-      }
       .onRelayCommand { action in
-        if action == .replyStart, let target = replyStart.target { jumpToReply(target) }
+        if action == .replyStart, let target = scrollState.replyStart.target { jumpToReply(target) }
         if action == .latest { latest() }
         guard action == .previous || action == .next else { return }
         let anchor = steppedTo.map(ResponseGroup.ID.message) ?? room.readingPosition?.row
@@ -1142,35 +1233,59 @@ private struct TranscriptRows: View {
           }
         }
       }
-      .onScrollGeometryChange(for: Bool.self) { geo in
-        geo.visibleRect.minY <= 0 && geo.visibleRect.height > 0
-      } action: { _, atTop in
-        guard atTop, start > 0, !following, restoring == nil, room.searchJump == nil else { return }
-        earlier(start)
+      .onScrollGeometryChange(for: ScrollSample.self) { geo in
+        ScrollSample(
+          bucket: Int((geo.visibleRect.minY / 4).rounded()),
+          atTop: geo.visibleRect.minY <= 0 && geo.visibleRect.height > 0,
+          atEnd: geo.atTranscriptEnd
+        )
+      } action: { old, sample in
+        let minY = CGFloat(sample.bucket) * 4
+        scrollState.updateVisibleTop(minY)
+        if scrollState.scrolling || sample.atEnd {
+          let nextFollowing = searchEnd == nil && sample.atEnd
+          scrollState.setFollowing(nextFollowing)
+          if nextFollowing {
+            restoring = nil
+            room.readingPosition = nil
+          }
+        }
+        if sample.atTop && !old.atTop, start > 0, !scrollState.following, restoring == nil, room.searchJump == nil {
+          earlier(start)
+        }
       }
       .onScrollPhaseChange { _, phase, context in
-        scrolling = phase == .interacting || phase == .decelerating
-        if scrolling { steppedTo = nil; restoring = nil }
-        if scrolling || phase == .idle && context.geometry.atTranscriptEnd {
-          following = searchEnd == nil && context.geometry.atTranscriptEnd
+        let active = phase == .interacting || phase == .decelerating
+        scrollState.scrolling = active
+        if active {
+          steppedTo = nil
+          restoring = nil
         }
-      }
-      .onScrollGeometryChange(for: Bool.self) { geo in
-        geo.atTranscriptEnd
-      } action: { _, atEnd in
-        if scrolling || atEnd { following = searchEnd == nil && atEnd }
+        let atEnd = context.geometry.atTranscriptEnd
+        if active || (phase == .idle && atEnd) {
+          let nextFollowing = searchEnd == nil && atEnd
+          scrollState.setFollowing(nextFollowing)
+          if nextFollowing {
+            restoring = nil
+            room.readingPosition = nil
+          }
+        }
+        if phase == .idle {
+          let exactY = context.geometry.visibleRect.minY
+          scrollState.updateVisibleTop(exactY)
+          if !scrollState.following && restoring == nil {
+            if let next = scrollState.readingPosition(at: exactY), room.readingPosition != next {
+              room.readingPosition = next
+            }
+          }
+        }
       }
       .overlay(alignment: .bottom) {
-        if !following {
-          let paper = Color(nsColor: .textBackgroundColor)
-          LinearGradient(colors: [paper.opacity(0), paper], startPoint: .top, endPoint: .bottom)
-            .frame(height: 36).padding(.bottom, bottomInset)
-            .modifier(TranscriptScrollerInset()).allowsHitTesting(false)
-        }
+        TranscriptBottomFade(scrollState: scrollState, bottomInset: bottomInset)
       }
       .overlay(alignment: .bottom) {
         TranscriptJumpButtons(
-          tracker: replyStart, following: following, bottomInset: bottomInset,
+          scrollState: scrollState, bottomInset: bottomInset,
           jumpToReply: jumpToReply, latest: latest)
       }
       .onChange(of: room.discussion.lines.last?.id) { _, new in
@@ -1179,11 +1294,12 @@ private struct TranscriptRows: View {
         if line.speaker == "我" && line.regarding == nil {
           steppedTo = nil
           restoring = nil
-          following = true
+          room.readingPosition = nil
+          scrollState.setFollowing(true)
           searchEnd = nil
           historyStart = ResponseGroup.pageStart(rows, before: rows.count)
         }
-        if following { position.scrollTo(edge: .bottom) }
+        if scrollState.following { position.scrollTo(edge: .bottom) }
       }
   }
   private func dismissUpdate(_ id: UUID) {
@@ -1203,7 +1319,7 @@ private struct TranscriptRows: View {
     if let id = room.discussion.unreadFollowUps?.first {
       HStack {
         Button("查看原回答的新补充") {
-          following = false
+          scrollState.setFollowing(false)
           let target = ResponseGroup.ID.replies(id)
           if let index = rows.firstIndex(where: { $0.id == target }) {
             if let end = searchEnd, index >= end {
