@@ -1410,7 +1410,7 @@ struct RoomView: View {
               : "输入问题，或用 @ 点名",
             text: $room.input, axis: .vertical
           )
-          .font(.system(size: 15)).lineLimit(1...7).textFieldStyle(.plain).focused($editing)
+          .font(.system(size: 15)).lineLimit(2...7).textFieldStyle(.plain).focused($editing)
           .padding(.horizontal, 6)
           .onSubmit { if !room.mentionKey(36) { room.send() } }
           HStack(spacing: 6) {
