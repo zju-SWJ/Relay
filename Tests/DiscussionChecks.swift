@@ -1191,4 +1191,21 @@ do {
     && folded!.head.contains("开头核心结论") && folded!.tail.contains("最后一段核心建议"),
     "从正中间向外折叠并始终保留开头与结尾")
   check(!ReplyCollapse.canCollapse("只有一段\n\n和结尾两段"), "少于三块不提供折叠")
+  check(ReplyCollapse.blocks(longReply, limit: 3) == Array(parts.prefix(3)), "按上限截断切块与完整结果前缀一致")
+  check(ReplyCollapse.canCollapse(longReply), "超过三块可折叠且支持提前终止")
+  let cachedFirst = ReplyMarkdown.cached(longReply)
+  let cachedSecond = ReplyMarkdown.cached(longReply)
+  check(cachedFirst.count == cachedSecond.count && cachedFirst.count == ReplyMarkdown(longReply).parts.count,
+    "Markdown 解析缓存结果与直接解析一致")
+  let tracker = ReplyStartTracker()
+  let firstRow = UUID()
+  let secondRow = UUID()
+  tracker.update(firstRow, value: 120)
+  check(tracker.target == 120, "记录当前跨顶部的回答起点")
+  tracker.update(secondRow, value: 360)
+  check(tracker.target == 360, "多条重叠时保留最靠下的回答起点")
+  tracker.update(secondRow, value: nil)
+  check(tracker.target == 120, "清除离开视口的回答后回退到剩余项")
+  tracker.update(firstRow, value: nil)
+  check(tracker.target == nil, "全部离开后隐藏返回开头按钮")
 }

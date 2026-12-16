@@ -73,6 +73,23 @@ struct ReplyMarkdown {
   private static let tokens = try! NSRegularExpression(pattern:
     #"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\z)|(`+)[^`\n]*?\2|(?<!\\)(\$\$.+?\$\$|\$(?![\s$])[^\n$]+?(?<![\s，。、：；！？])\$(?![\d\\])|\\\(.+?\\\)|\\\[.+?\\\])"#)
   private static let strong = try! NSRegularExpression(pattern: #"(?<![\\*])\*\*(?!\s|\*)([^\n]*?\S)\*\*(?!\*)"#)
+  private final class CacheBox {
+    let parts: [Part]
+    init(_ parts: [Part]) { self.parts = parts }
+  }
+  private static let cache: NSCache<NSString, CacheBox> = {
+    let store = NSCache<NSString, CacheBox>()
+    store.countLimit = 256
+    return store
+  }()
+
+  static func cached(_ input: String) -> [Part] {
+    let key = input as NSString
+    if let hit = cache.object(forKey: key) { return hit.parts }
+    let parts = ReplyMarkdown(input).parts
+    cache.setObject(CacheBox(parts), forKey: key)
+    return parts
+  }
 
   init(_ input: String) {
     var parts = [Part]()
@@ -321,17 +338,17 @@ struct CollapsedReply: Equatable {
 }
 
 enum ReplyCollapse {
-  static func blocks(_ input: String) -> [String] {
-    let lines = input.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+  static func blocks(_ input: String, limit: Int? = nil) -> [String] {
     var result = [String]()
-    var current = [String]()
+    var current = [Substring]()
     var fence: (char: Character, count: Int)? = nil
     var mathFence: String? = nil
 
     func flush() {
+      guard !current.isEmpty else { return }
       let text = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
       if !text.isEmpty { result.append(text) }
-      current.removeAll()
+      current.removeAll(keepingCapacity: true)
     }
     func fencePrefix(_ trimmed: Substring) -> (Character, Int)? {
       guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
@@ -350,7 +367,12 @@ enum ReplyCollapse {
       return compact.allSatisfy { $0 == c }
     }
 
-    for line in lines {
+    var index = input.startIndex
+    while index < input.endIndex {
+      if let limit, result.count >= limit { return Array(result.prefix(limit)) }
+      let newline = input[index...].firstIndex(where: \.isNewline)
+      let line = input[index..<(newline ?? input.endIndex)]
+      index = newline.map { input.index(after: $0) } ?? input.endIndex
       let trimmed = line.drop { $0 == " " || $0 == "\t" }
       let stripped = trimmed.trimmingCharacters(in: .whitespaces)
       if let open = fence {
@@ -409,11 +431,12 @@ enum ReplyCollapse {
       }
     }
     flush()
+    if let limit, result.count > limit { return Array(result.prefix(limit)) }
     return result
   }
 
   static func canCollapse(_ input: String) -> Bool {
-    blocks(input).count >= 3
+    blocks(input, limit: 3).count >= 3
   }
 
   private static func weight(_ block: String) -> CGFloat {
@@ -495,7 +518,7 @@ struct ResponseBody: View, Equatable {
   let text: String
   var sourceID: UUID? = nil
   var body: some View {
-    let parts = ReplyMarkdown(text).parts
+    let parts = ReplyMarkdown.cached(text)
     VStack(alignment: .leading, spacing: 14) {
       ForEach(parts.indices, id: \.self) { i in
         switch parts[i] {

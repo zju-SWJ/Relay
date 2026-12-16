@@ -274,17 +274,21 @@ private struct StreamingText: NSViewRepresentable {
 private let messageGap: CGFloat = 34
 private let replyBorderInset: CGFloat = 11
 
+@Observable final class MessageHoverState {
+  var hovered = false
+}
+
 extension EnvironmentValues {
-  @Entry var messageHovered = false
+  @Entry var messageHover: MessageHoverState? = nil
 }
 
 private struct MessageHover: ViewModifier {
-  @State private var hovered = false
+  @State private var state = MessageHoverState()
 
   func body(content: Content) -> some View {
-    content.environment(\.messageHovered, hovered)
+    content.environment(\.messageHover, state)
       .contentShape(Rectangle())
-      .onHover { hovered = $0 }
+      .onHover { state.hovered = $0 }
   }
 }
 
@@ -310,8 +314,9 @@ private struct MessageTime: View {
 private struct MessageActions: View {
   let line: DiscussionLine
   var separate = false
-  @Environment(\.messageHovered) private var hovered
+  @Environment(\.messageHover) private var hover
   @State private var copied = false
+  private var hovered: Bool { hover?.hovered ?? false }
 
   var body: some View {
     HStack(spacing: 7) {
@@ -488,7 +493,7 @@ private struct AnswerRow: View {
 }
 
 // Only the view groups by question. History and receipts keep their arrival order.
-struct ReadingPosition {
+struct ReadingPosition: Equatable {
   let row: ResponseGroup.ID
   let offset: CGFloat
 }
@@ -875,27 +880,75 @@ private struct ComparisonColumn<Content: View, Footer: View>: View {
 // origin stays fixed while scrolling, including when two answers are stacked.
 private enum TranscriptSpace { case content }
 
-struct ReplyStart: PreferenceKey {
-  static var defaultValue: CGFloat? { nil }
-  static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-    if let next = nextValue() { value = next }
-  }
-
+enum ReplyStart {
   static func canJump(height: CGFloat, visibleTop: CGFloat) -> Bool {
     visibleTop > 24 && height - visibleTop > 48
   }
 }
 
-private struct TrackReplyStart: ViewModifier {
-  func body(content: Content) -> some View {
-    content.background {
-      GeometryReader { proxy in
-        let top = proxy.bounds(of: .scrollView)?.minY ?? 0
-        Color.clear.preference(key: ReplyStart.self,
-          value: ReplyStart.canJump(height: proxy.size.height, visibleTop: top)
-            ? proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded() : nil)
-      }
+@Observable final class ReplyStartTracker {
+  @ObservationIgnored private var active = [UUID: CGFloat]()
+  private(set) var target: CGFloat?
+
+  func update(_ id: UUID, value: CGFloat?) {
+    if let value {
+      if active[id] == value { return }
+      active[id] = value
+    } else {
+      guard active.removeValue(forKey: id) != nil else { return }
     }
+    let next = active.values.max()
+    if target != next { target = next }
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var replyStartTracker: ReplyStartTracker? = nil
+}
+
+private struct TrackReplyStart: ViewModifier {
+  @Environment(\.replyStartTracker) private var tracker
+  @State private var id = UUID()
+
+  func body(content: Content) -> some View {
+    content
+      .onGeometryChange(for: CGFloat?.self) { proxy in
+        let top = proxy.bounds(of: .scrollView)?.minY ?? 0
+        return ReplyStart.canJump(height: proxy.size.height, visibleTop: top)
+          ? proxy.frame(in: .named(TranscriptSpace.content)).minY.rounded() : nil
+      } action: { value in
+        tracker?.update(id, value: value)
+      }
+      .onDisappear {
+        tracker?.update(id, value: nil)
+      }
+  }
+}
+
+private struct TranscriptJumpButtons: View {
+  let tracker: ReplyStartTracker
+  let following: Bool
+  let bottomInset: CGFloat
+  let jumpToReply: (CGFloat) -> Void
+  let latest: () -> Void
+
+  private func jumpButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: icon).frame(width: 30, height: 30)
+        .background(.regularMaterial, in: Circle())
+        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
+    }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+  }
+
+  var body: some View {
+    VStack(spacing: 6) {
+      if let start = tracker.target {
+        jumpButton("arrow.up", "回到本条回答开头") { jumpToReply(start) }
+      }
+      if !following {
+        jumpButton("arrow.down", "回到最新消息", action: latest)
+      }
+    }.padding(.bottom, bottomInset + 8).modifier(TranscriptScrollerInset())
   }
 }
 
@@ -914,7 +967,7 @@ private struct TranscriptRows: View {
   }
   @State private var restoring: ReadingPosition?
   @State private var steppedTo: UUID?
-  @State private var replyStart: CGFloat?
+  @State private var replyStart = ReplyStartTracker()
   private var updateHeight: CGFloat { room.discussion.unreadFollowUps?.first == nil ? 0 : 24 }
   private var bottomInset: CGFloat { composerHeight + updateHeight }
 
@@ -1011,13 +1064,6 @@ private struct TranscriptRows: View {
     historyStart = ResponseGroup.pageStart(rows, before: start)
     position.scrollTo(id: rows[start].id, anchor: .top)
   }
-  private func jumpButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: icon).frame(width: 30, height: 30)
-        .background(.regularMaterial, in: Circle())
-        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
-    }.buttonStyle(.plain).help(title).accessibilityLabel(title)
-  }
   private func jumpToReply(_ start: CGFloat) {
     following = false
     position.scrollTo(y: max(0, start - 12))
@@ -1063,7 +1109,8 @@ private struct TranscriptRows: View {
         ForEach(rows[min(start, end)..<end]) { group in
           rowView(group)
             .onGeometryChange(for: RowLocation?.self) { proxy in
-              guard !following, let top = proxy.bounds(of: .scrollView)?.minY else { return nil }
+              guard !following, !scrolling || restoring != nil,
+                let top = proxy.bounds(of: .scrollView)?.minY else { return nil }
               if let restoring {
                 guard restoring.row == group.id, composerHeight > 0 else { return nil }
                 // Earlier rows can still be reflowing. Keep the anchor until it lands.
@@ -1079,8 +1126,9 @@ private struct TranscriptRows: View {
               case .restore(let y):
                 if restoring?.row == group.id { position.scrollTo(y: max(0, y)) }
               case .remember(let offset):
-                restoring = nil
-                room.readingPosition = ReadingPosition(row: group.id, offset: offset)
+                if restoring != nil { restoring = nil }
+                let next = ReadingPosition(row: group.id, offset: offset)
+                if room.readingPosition != next { room.readingPosition = next }
               }
             }
             .id(group.id)
@@ -1097,6 +1145,7 @@ private struct TranscriptRows: View {
         .padding(.top, 24).padding(.bottom, 16)
         .frame(maxWidth: .infinity)
         .coordinateSpace(name: TranscriptSpace.content)
+        .environment(\.replyStartTracker, replyStart)
         .background { BottomAnchor(enabled: following && !scrolling).allowsHitTesting(false) }
     }
       // Reserve room for the composer without shortening the native scroller.
@@ -1116,9 +1165,8 @@ private struct TranscriptRows: View {
       .onChange(of: following) { _, enabled in
         if enabled { restoring = nil; room.readingPosition = nil }
       }
-      .onPreferenceChange(ReplyStart.self) { replyStart = $0 }
       .onRelayCommand { action in
-        if action == .replyStart, let replyStart { jumpToReply(replyStart) }
+        if action == .replyStart, let target = replyStart.target { jumpToReply(target) }
         if action == .latest { latest() }
         guard action == .previous || action == .next else { return }
         let anchor = steppedTo.map(ResponseGroup.ID.message) ?? room.readingPosition?.row
@@ -1168,14 +1216,9 @@ private struct TranscriptRows: View {
         }
       }
       .overlay(alignment: .bottom) {
-        VStack(spacing: 6) {
-          if let replyStart {
-            jumpButton("arrow.up", "回到本条回答开头") { jumpToReply(replyStart) }
-          }
-          if !following {
-            jumpButton("arrow.down", "回到最新消息", action: latest)
-          }
-        }.padding(.bottom, bottomInset + 8).modifier(TranscriptScrollerInset())
+        TranscriptJumpButtons(
+          tracker: replyStart, following: following, bottomInset: bottomInset,
+          jumpToReply: jumpToReply, latest: latest)
       }
       .onChange(of: room.discussion.lines.last?.id) { _, new in
         guard new != nil, let line = room.discussion.lines.last else { return }
@@ -1279,42 +1322,16 @@ struct SharingPreview: View {
   }
 }
 
-struct RoomView: View {
+private struct RoomComposer: View {
   @Bindable var room: Room
-  let sideBySide: Bool
-  let resizing: Bool
+  let onHeight: (CGFloat) -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var dropping = false
-  @State private var composerHeight: CGFloat = 0
   @State private var previewing = false
   @State private var opening = true
-  @FocusState var editing: Bool
+  @FocusState private var editing: Bool
   private var paper: Color { Color(nsColor: .textBackgroundColor) }
-  private var empty: some View {
-    VStack(spacing: 16) {
-      HStack(spacing: 15) {
-        Face(model: .gpt, size: 32)
-        Image(systemName: "arrow.left.arrow.right").font(.system(size: 16, weight: .medium))
-          .foregroundStyle(.tertiary)
-        Face(model: .gemini, size: 34)
-      }.padding(.bottom, 5)
-      if room.pair != nil {
-        Text("接着两边的对话聊").font(.system(size: 23, weight: .semibold))
-        VStack(spacing: 7) {
-          Text(room.discussion.sharing
-            ? "两边各自保留原对话。问其中一方时，会带上另一方在这里的新回复。"
-            : "两边各自保留原对话。共享已关闭，新的问答不会互传。")
-          if room.discussion.sharing {
-            Text("要分享旧消息，回到原对话按 \(shortcut.title)，选好后点「添加到群聊」。")
-          }
-        }.font(.system(size: 14)).multilineTextAlignment(.center).lineSpacing(4)
-          .foregroundStyle(.secondary).padding(.horizontal, 24)
-      } else {
-        Text("从一个问题开始").font(.system(size: 23, weight: .semibold))
-      }
 
-    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-  }
   @ViewBuilder private var statusBar: some View {
     if room.incompleteAddress && room.suggestion == nil {
       Text("请补全 @GPT 或 @Gemini，删除 @ 可问两位。").font(.callout).foregroundStyle(.secondary)
@@ -1631,15 +1648,8 @@ struct RoomView: View {
   }
 
   var body: some View {
-    ZStack(alignment: .bottom) {
-      if room.discussion.lines.isEmpty {
-        empty.padding(.bottom, composerHeight)
-      } else {
-        TranscriptViewport(resizing: resizing,
-          content: RoomTranscript(composerHeight: composerHeight, room: room, sideBySide: sideBySide))
-      }
-      composer.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
-    }.background(paper)
+    composer
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }
       .onAppear { editing = true }
       .onRelayCommand { action in
         if action == .sharing { setSharing(!room.discussion.sharing) }
@@ -1661,5 +1671,52 @@ struct RoomView: View {
         }
       }
       .onDisappear { room.composing = false }
+  }
+}
+
+struct RoomView: View {
+  let room: Room
+  let sideBySide: Bool
+  let resizing: Bool
+  @State private var composerHeight: CGFloat = 0
+  private var paper: Color { Color(nsColor: .textBackgroundColor) }
+
+  private var empty: some View {
+    VStack(spacing: 16) {
+      HStack(spacing: 15) {
+        Face(model: .gpt, size: 32)
+        Image(systemName: "arrow.left.arrow.right").font(.system(size: 16, weight: .medium))
+          .foregroundStyle(.tertiary)
+        Face(model: .gemini, size: 34)
+      }.padding(.bottom, 5)
+      if room.pair != nil {
+        Text("接着两边的对话聊").font(.system(size: 23, weight: .semibold))
+        VStack(spacing: 7) {
+          Text(room.discussion.sharing
+            ? "两边各自保留原对话。问其中一方时，会带上另一方在这里的新回复。"
+            : "两边各自保留原对话。共享已关闭，新的问答不会互传。")
+          if room.discussion.sharing {
+            Text("要分享旧消息，回到原对话按 \(shortcut.title)，选好后点「添加到群聊」。")
+          }
+        }.font(.system(size: 14)).multilineTextAlignment(.center).lineSpacing(4)
+          .foregroundStyle(.secondary).padding(.horizontal, 24)
+      } else {
+        Text("从一个问题开始").font(.system(size: 23, weight: .semibold))
+      }
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  var body: some View {
+    ZStack(alignment: .bottom) {
+      if room.discussion.lines.isEmpty {
+        empty.padding(.bottom, composerHeight)
+      } else {
+        TranscriptViewport(resizing: resizing,
+          content: RoomTranscript(composerHeight: composerHeight, room: room, sideBySide: sideBySide))
+      }
+      RoomComposer(room: room) { height in
+        if abs(composerHeight - height) > 0.5 { composerHeight = height }
+      }
+    }.background(paper)
   }
 }

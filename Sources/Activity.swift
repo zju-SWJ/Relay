@@ -171,7 +171,8 @@ struct ReplyDetails: View {
   let context: ContextSample?
   let room: Room
   let line: DiscussionLine
-  @Environment(\.messageHovered) private var hovered
+  @Environment(\.messageHover) private var hover
+  private var hovered: Bool { hover?.hovered ?? false }
   @State private var minutes = "60"
   private var scheduled: FollowUp? { room.followUps.first { $0.answer == line.id } }
   private var canSchedule: Bool {
