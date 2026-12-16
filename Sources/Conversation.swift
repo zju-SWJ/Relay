@@ -1305,7 +1305,9 @@ struct RoomView: View {
     editing = true
   }
 
-  private func sharingSegment(_ title: String, selected: Bool, hint: String, action: @escaping () -> Void) -> some View {
+  private func sharingSegment(
+    _ title: String, selected: Bool, accent: Color? = nil, hint: String, action: @escaping () -> Void
+  ) -> some View {
     Button(action: action) {
       Text(title)
         .font(.system(size: 13, weight: selected ? .medium : .regular))
@@ -1315,8 +1317,16 @@ struct RoomView: View {
         .background {
           if selected {
             Capsule().fill(paper)
+              .overlay {
+                if let accent { Capsule().fill(accent.opacity(0.10)) }
+              }
               .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-              .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+              .overlay(
+                Capsule().strokeBorder(
+                  accent.map { $0.opacity(0.55) } ?? Color.primary.opacity(0.08),
+                  lineWidth: accent == nil ? 1 : 1.25
+                )
+              )
           }
         }
         .contentShape(Capsule())
@@ -1331,13 +1341,15 @@ struct RoomView: View {
     return HStack(spacing: 2) {
       sharingSegment("共享", selected: on,
         hint: "共享对话记录，两位模型可以看到彼此的回答。右键可预览共享记录。") { setSharing(true) }
-      sharingSegment("隔离", selected: !on,
+      sharingSegment("隔离", selected: !on, accent: .orange,
         hint: "隔离对话记录，提问时不附带另一方的消息。切回共享后下次提问会补发。") { setSharing(false) }
     }
     .padding(3)
     .frame(height: composerHeaderHeight)
-    .background(Color.primary.opacity(0.055), in: Capsule())
-    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+    .background(on ? Color.primary.opacity(0.055) : Color.orange.opacity(0.07), in: Capsule())
+    .overlay(
+      Capsule().strokeBorder(on ? Color.primary.opacity(0.08) : Color.orange.opacity(0.20))
+    )
     .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: on)
     .popover(isPresented: $previewing, arrowEdge: .bottom) {
       SharingPreview(discussion: room.discussion,
