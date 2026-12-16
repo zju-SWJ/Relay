@@ -129,6 +129,7 @@ private struct ReceiptButton: View {
 
 private struct SharingGlyph: View, Animatable {
   var progress: CGFloat
+  var size: CGFloat = 26
   var animatableData: CGFloat {
     get { progress }
     set { progress = newValue }
@@ -143,19 +144,21 @@ private struct SharingGlyph: View, Animatable {
         cg.scaleBy(x: scale, y: scale)
         RelayMark.draw(in: cg, progress: progress, tint: progress < 0.5 ? ink : nil)
       }
-    }.frame(width: 32, height: 32).accessibilityHidden(true)
+    }.frame(width: size, height: size).accessibilityHidden(true)
   }
 }
 
 private let composerButtonSize: CGFloat = 34
+private let composerHeaderHeight: CGFloat = 28
 
 private struct ComposerButtonStyle: ButtonStyle {
+  var size: CGFloat = composerButtonSize
   @State private var hovering = false
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .frame(width: composerButtonSize, height: composerButtonSize)
+      .frame(width: size, height: size)
       .background(Color.primary.opacity(configuration.isPressed ? 0.10 : (hovering ? 0.055 : 0)), in: Circle())
-      .contentShape(Rectangle())
+      .contentShape(Circle())
       .onHover { hovering = $0 }
   }
 }
@@ -1221,10 +1224,10 @@ struct RoomView: View {
           room.toggleRecipient(model)
           editing = true
         } label: {
-          Face(model: model, size: 16)
+          Face(model: model, size: 15)
             .saturation(targeted ? 1 : 0)
             .opacity(targeted ? (active.isEmpty ? 0.55 : 1) : 0.24)
-            .frame(width: 28, height: 28)
+            .frame(width: 24, height: 24)
             .background(
               selected ? Color.primary.opacity(0.085) : Color.clear,
               in: Circle()
@@ -1236,13 +1239,14 @@ struct RoomView: View {
           .help(tip)
       }
     }
-    .padding(3)
+    .padding(2)
+    .frame(height: composerHeaderHeight)
     .background(
-      Color.primary.opacity(active.isEmpty ? 0.03 : 0.05),
+      Color.primary.opacity(active.isEmpty ? 0.035 : 0.055),
       in: Capsule()
     )
     .overlay(
-      Capsule().strokeBorder(Color.primary.opacity(active.isEmpty ? 0.05 : 0.09))
+      Capsule().strokeBorder(Color.primary.opacity(active.isEmpty ? 0.06 : 0.10))
     )
     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
   }
@@ -1305,32 +1309,33 @@ struct RoomView: View {
     editing = true
   }
 
-  private var sharingButtons: some View {
+  private var sharingButton: some View {
     let on = room.discussion.sharing
     let hint = on
-      ? "一起问。点击切换到分别问。"
-      : "分别问。重新开启共享后，下次提问会补上此前未共享的消息。"
-    return HStack(spacing: 6) {
-      Button {
-        previewing = true
-      } label: {
-        Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 16))
-          .foregroundStyle(Color.primary.opacity(0.75))
-      }.help("共享预览 · 查看下次会附带的历史消息").accessibilityLabel("共享预览")
-        .popover(isPresented: $previewing, arrowEdge: .bottom) {
-          SharingPreview(discussion: room.discussion,
-            target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
-            .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
-        }
-      Button(action: toggleSharing) {
-        SharingGlyph(progress: on ? 1 : 0)
-          .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
-      }.help(hint).accessibilityLabel("共享对话")
-        .accessibilityValue(on ? "已开启" : "已关闭").accessibilityHint(hint)
-    }.buttonStyle(ComposerButtonStyle()).fixedSize()
+      ? "一起问。点击切换到分别问，右键可预览共享记录。"
+      : "分别问。重新开启共享后，下次提问会补上此前未共享的消息，右键可预览。"
+    return Button(action: toggleSharing) {
+      SharingGlyph(progress: on ? 1 : 0, size: 26)
+        .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
+    }.buttonStyle(ComposerButtonStyle(size: composerHeaderHeight)).fixedSize()
+      .help(hint).accessibilityLabel("共享对话")
+      .accessibilityValue(on ? "已开启" : "已关闭").accessibilityHint(hint)
+      .popover(isPresented: $previewing, arrowEdge: .bottom) {
+        SharingPreview(discussion: room.discussion,
+          target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
+          .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
+      }
       .contextMenu {
         Button("共享预览…") { previewing = true }
       }
+  }
+  private var composerHeader: some View {
+    HStack(spacing: 8) {
+      recipientPicker
+      Rectangle().fill(Color.primary.opacity(0.11)).frame(width: 1, height: 14)
+      sharingButton
+      Spacer(minLength: 0)
+    }.padding(.horizontal, 4)
   }
   private var attachButton: some View {
     Button {
@@ -1392,35 +1397,36 @@ struct RoomView: View {
         }
       }
       if room.loadingFiles > 0 { ProgressView().controlSize(.small) }
-      VStack(alignment: .leading, spacing: 10) {
-        if !room.attachments.isEmpty {
-          AttachmentStrip(files: room.attachments, remove: room.removeAttachment)
+      VStack(alignment: .leading, spacing: 8) {
+        composerHeader
+        VStack(alignment: .leading, spacing: 10) {
+          if !room.attachments.isEmpty {
+            AttachmentStrip(files: room.attachments, remove: room.removeAttachment)
+          }
+          draftReferences
+          TextField(
+            room.pending.count == 2
+              ? "可以先写下一句，不会自动发送"
+              : "输入问题，或用 @ 点名",
+            text: $room.input, axis: .vertical
+          )
+          .font(.system(size: 15)).lineLimit(1...7).textFieldStyle(.plain).focused($editing)
+          .padding(.horizontal, 6)
+          .onSubmit { if !room.mentionKey(36) { room.send() } }
+          HStack(spacing: 6) {
+            attachButton
+            Spacer(minLength: 0)
+            sendKey
+          }
         }
-        draftReferences
-        TextField(
-          room.pending.count == 2
-            ? "可以先写下一句，不会自动发送"
-            : (room.discussion.sharing ? "一起问，或用 @ 点名" : "分别问，或用 @ 点名"),
-          text: $room.input, axis: .vertical
-        )
-        .font(.system(size: 15)).lineLimit(1...7).textFieldStyle(.plain).focused($editing)
-        .padding(.horizontal, 6)
-        .onSubmit { if !room.mentionKey(36) { room.send() } }
-        HStack(spacing: 6) {
-          recipientPicker.padding(.trailing, 2)
-          attachButton
-          sharingButtons
-          Spacer(minLength: 0)
-          sendKey
+        .padding(10).padding(.top, 4)
+        .background {
+          let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+          shape.fill(paper)
+            .shadow(color: .black.opacity(0.065), radius: 14, y: 2)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.10)))
+            .onTapGesture { editing = true }
         }
-      }
-      .padding(10).padding(.top, 4)
-      .background {
-        let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
-        shape.fill(paper)
-          .shadow(color: .black.opacity(0.065), radius: 14, y: 2)
-          .overlay(shape.strokeBorder(Color.primary.opacity(0.10)))
-          .onTapGesture { editing = true }
       }
       .overlay(alignment: .topLeading) { candidates }
     }
@@ -1436,7 +1442,7 @@ struct RoomView: View {
       }
     }
     .conversationWidth()
-    .padding(.bottom, 16).padding(.top, 3)
+    .padding(.bottom, 16).padding(.top, 6)
     .modifier(TranscriptScrollerInset(coversTranscript: true))
   }
   private func focusComposer() {
