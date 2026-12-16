@@ -446,45 +446,27 @@ private struct QuestionRow: View {
 
 private struct AnswerRow: View {
   let line: DiscussionLine
-  var collapsed: CollapsedReply? = nil
-  var canAlign = false
-  var toggleAlign: (() -> Void)? = nil
+  var align: AlignControl? = nil
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if let model = Participant(rawValue: line.speaker) {
         ReplyHeader(model: model, setting: line.setting, regarding: line.regarding) {
-          if let toggleAlign, canAlign || collapsed != nil {
-            let isCollapsed = collapsed != nil
-            Button(action: toggleAlign) {
-              HStack(spacing: 4) {
-                Image(systemName: isCollapsed ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
-                  .font(.system(size: 11))
-                Text(isCollapsed ? "展开全文" : "对齐首尾")
-                  .font(.system(size: 12))
-              }
-              .foregroundStyle(isCollapsed ? Color.accentColor : Color.secondary)
-              .padding(.horizontal, 8).padding(.vertical, 3)
-              .background(
-                Color.primary.opacity(isCollapsed ? 0.06 : 0.04),
-                in: Capsule()
-              )
-              .contentShape(Capsule())
-            }.buttonStyle(.plain).fixedSize()
-              .help(isCollapsed ? "展开中间收起的内容" : "按另一栏高度收起中间段落，便于同屏对照首尾")
+          if let header = align?.headerAction {
+            AlignButton(title: header.title, expanded: align?.collapsed == nil, action: header.action)
           }
         }
       }
-      if let c = collapsed {
+      if let c = align?.collapsed {
         ResponseBody(text: c.head, sourceID: line.id).equatable()
         Button {
-          toggleAlign?()
+          align?.toggle?()
         } label: {
           HStack(spacing: 8) {
             Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 1)
             HStack(spacing: 5) {
               Image(systemName: "rectangle.expand.vertical").font(.system(size: 11))
-              Text("已收起中间 \(c.hiddenCount) 段 · 展开全文").font(.system(size: 12, weight: .medium))
+              Text("已收起 \(c.hiddenCount) 段 · 展开").font(.system(size: 12, weight: .medium))
             }
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10).padding(.vertical, 5)
@@ -773,12 +755,39 @@ func replyFooterOffset(rowHeight: CGFloat, columnHeight: CGFloat) -> CGFloat {
   return gap <= 112 ? gap : 0
 }
 
+private struct AlignControl {
+  let collapsed: CollapsedReply?
+  let headerAction: (title: String, action: () -> Void)?
+  let toggle: (() -> Void)?
+}
+
+private struct AlignButton: View {
+  let title: String
+  let expanded: Bool
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Image(systemName: expanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+          .font(.system(size: 11))
+        Text(title).font(.system(size: 12))
+      }
+      .foregroundStyle(expanded ? Color.secondary : Color.accentColor)
+      .padding(.horizontal, 8).padding(.vertical, 3)
+      .background(Color.primary.opacity(expanded ? 0.04 : 0.06), in: Capsule())
+      .contentShape(Capsule())
+    }.buttonStyle(.plain).fixedSize()
+      .help(expanded ? "按另一栏高度收起中间段落，便于同屏对照首尾" : "展开中间收起的内容")
+  }
+}
+
 private struct PairedReplies<Column: View>: View {
   let group: ResponseGroup
   let models: [Participant]
   let searchMatch: UUID?
   @ViewBuilder let column: (
-    Participant, CollapsedReply?, Bool, @escaping () -> Void, @escaping (CGFloat) -> Void
+    Participant, AlignControl, @escaping (CGFloat) -> Void
   ) -> Column
 
   @State private var heights = [Participant: CGFloat]()
@@ -805,20 +814,25 @@ private struct PairedReplies<Column: View>: View {
     collapsed[model] = folded
   }
 
+  private func control(for model: Participant) -> AlignControl {
+    let folded = collapsed[model]
+    let selfAlign = canAlign(model)
+    let header: (String, () -> Void)? =
+      folded != nil ? ("展开全文", { toggle(model) })
+      : (selfAlign ? ("收起中间", { toggle(model) }) : nil)
+    return AlignControl(
+      collapsed: folded, headerAction: header,
+      toggle: (folded != nil || selfAlign) ? { toggle(model) } : nil)
+  }
+
   var body: some View {
     HStack(alignment: .top, spacing: 64) {
       ForEach(models, id: \.self) { model in
-        column(
-          model,
-          collapsed[model],
-          canAlign(model),
-          { toggle(model) },
-          { h in
-            if collapsed[model] == nil, abs((heights[model] ?? 0) - h) > 1 {
-              heights[model] = h
-            }
+        column(model, control(for: model)) { h in
+          if collapsed[model] == nil, abs((heights[model] ?? 0) - h) > 1 {
+            heights[model] = h
           }
-        )
+        }
       }
     }
     .coordinateSpace(name: group.id)
@@ -923,13 +937,12 @@ private struct TranscriptRows: View {
     }
   }
   @ViewBuilder private func column(
-    _ model: Participant, group: ResponseGroup, collapsed: CollapsedReply? = nil,
-    canAlign: Bool = false, toggleAlign: (() -> Void)? = nil
+    _ model: Participant, group: ResponseGroup, align: AlignControl? = nil
   ) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
-        AnswerRow(line: answer, collapsed: collapsed, canAlign: canAlign, toggleAlign: toggleAlign)
+        AnswerRow(line: answer, align: align)
           .searchHighlight(room.searchMatch == answer.id).id(answer.id)
         ForEach(updates) { update in
           if let date = update.addedAt {
@@ -948,8 +961,7 @@ private struct TranscriptRows: View {
     }
   }
   @ViewBuilder private func reply(
-    _ model: Participant, in group: ResponseGroup, paired: Bool, collapsed: CollapsedReply? = nil,
-    canAlign: Bool = false, toggleAlign: (() -> Void)? = nil,
+    _ model: Participant, in group: ResponseGroup, paired: Bool, align: AlignControl? = nil,
     onHeight: ((CGFloat) -> Void)? = nil
   ) -> some View {
     let answer = group.answer(model)
@@ -958,7 +970,7 @@ private struct TranscriptRows: View {
     let receipt = (latest ?? answer).flatMap { room.receipt(for: $0) }
     if paired {
       ComparisonColumn(rowID: group.id, receipt: receipt) {
-        column(model, group: group, collapsed: collapsed, canAlign: canAlign, toggleAlign: toggleAlign)
+        column(model, group: group, align: align)
           .onGeometryChange(for: CGFloat.self, of: \.size.height) { _, h in onHeight?(h) }
       } footer: {
         if let answer {
@@ -982,9 +994,8 @@ private struct TranscriptRows: View {
         footer(line, receipt: receipt)
       }.replyOutline(receipt).modifier(MessageHover()).modifier(TrackReplyStart())
     } else if sideBySide && models.count == 2 {
-      PairedReplies(group: group, models: models, searchMatch: room.searchMatch) { model, collapsed, canAlign, toggle, onHeight in
-        reply(model, in: group, paired: true, collapsed: collapsed, canAlign: canAlign,
-          toggleAlign: toggle, onHeight: onHeight)
+      PairedReplies(group: group, models: models, searchMatch: room.searchMatch) { model, align, onHeight in
+        reply(model, in: group, paired: true, align: align, onHeight: onHeight)
       }
     } else {
       VStack(alignment: .leading, spacing: 41) {
