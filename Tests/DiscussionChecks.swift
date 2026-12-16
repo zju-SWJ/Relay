@@ -1003,7 +1003,7 @@ do {
   let restored = try JSONDecoder().decode(Discussion.self, from: JSONEncoder().encode(d))
   check(restored.lines.map(\.sharingAtSend) == [nil, false, nil, nil, true, false],
         "发送时记录开关，旧消息、回复不标记，切换和重开后保持")
-  check(restored.lines.map(\.questionMode) == [nil, "分别问", nil, nil, "一起问", "分别问"],
+  check(restored.lines.map(\.questionMode) == [nil, "隔离", nil, nil, "共享", "隔离"],
         "悬停只显示原提问模式，兼容纯附件和旧记录")
   check(follow[0].line.text == "@Gemini 追问" && last[0].line.text == "@GPT 单问",
         "点名对象仍保留在气泡中，与历史共享开关无关")

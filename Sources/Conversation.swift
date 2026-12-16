@@ -127,27 +127,6 @@ private struct ReceiptButton: View {
   }
 }
 
-private struct SharingGlyph: View, Animatable {
-  var progress: CGFloat
-  var size: CGFloat = 26
-  var animatableData: CGFloat {
-    get { progress }
-    set { progress = newValue }
-  }
-
-  var body: some View {
-    Canvas { context, size in
-      let ink = Color.primary.opacity(0.62).resolve(in: context.environment).cgColor
-      context.withCGContext { cg in
-        cg.translateBy(x: size.width / 2, y: size.height / 2)
-        let scale = size.width / 86
-        cg.scaleBy(x: scale, y: scale)
-        RelayMark.draw(in: cg, progress: progress, tint: progress < 0.5 ? ink : nil)
-      }
-    }.frame(width: size, height: size).accessibilityHidden(true)
-  }
-}
-
 private let composerButtonSize: CGFloat = 34
 private let composerHeaderHeight: CGFloat = 36
 
@@ -292,7 +271,7 @@ private struct MessageHover: ViewModifier {
 
 extension DiscussionLine {
   var questionMode: String? {
-    sharingAtSend.map { $0 ? "一起问" : "分别问" }
+    sharingAtSend.map { $0 ? "共享" : "隔离" }
   }
 }
 
@@ -317,7 +296,7 @@ private struct MessageActions: View {
 
   var body: some View {
     HStack(spacing: 7) {
-      if separate { Text("分别问").help("发送时未附带群聊记录") }
+      if separate { Text("隔离").help("发送时未附带群聊记录") }
       if line.speaker == "我" {
         if let mode = line.questionMode { Text(verbatim: mode) }
         MessageTime(date: line.addedAt)
@@ -1207,48 +1186,67 @@ struct RoomView: View {
       Text(room.notice).font(.callout).foregroundStyle(.secondary)
     }
   }
+  private func recipientButton(_ model: Participant, active: Set<Participant>, single: Participant?) -> some View {
+    let targeted = active.isEmpty || active.contains(model)
+    let selected = single == model
+    let ring = model == .gpt ? Color.blue : Color.purple
+    let tip =
+      selected
+      ? "仅发给 \(model.rawValue)，点击改为问两位"
+      : "仅发给 \(model.rawValue)"
+        + (room.pending[model] != nil ? "（正在回复）" : "")
+    return Button {
+      room.toggleRecipient(model)
+      editing = true
+    } label: {
+      Face(model: model, size: 19)
+        .scaleEffect(targeted ? 1 : 0.86)
+        .saturation(targeted ? 1 : 0)
+        .opacity(targeted ? (active.isEmpty ? 0.65 : 1) : 0.20)
+        .frame(width: 30, height: 30)
+        .background {
+          if selected {
+            Circle().fill(paper)
+              .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+              .overlay(Circle().strokeBorder(ring.opacity(0.60), lineWidth: 1.25))
+          }
+        }
+        .contentShape(Circle())
+    }.buttonStyle(.plain)
+      .accessibilityLabel("发送给 " + model.rawValue)
+      .accessibilityValue(selected ? "仅此模型" : (targeted ? "与另一位一起" : "未选中"))
+      .help(tip)
+  }
   private var recipientPicker: some View {
     let explicit = room.explicitRecipients
     let active = room.recipients
     let single = explicit.count == 1 ? explicit.first : nil
-    return HStack(spacing: 4) {
-      ForEach(Participant.allCases, id: \.self) { model in
-        let targeted = active.isEmpty || active.contains(model)
-        let selected = single == model
-        let tip =
-          selected
-          ? "仅发给 \(model.rawValue)，点击改为问两位"
-          : "仅发给 \(model.rawValue)"
-            + (room.pending[model] != nil ? "（正在回复）" : "")
-        Button {
-          room.toggleRecipient(model)
-          editing = true
-        } label: {
-          Face(model: model, size: 19)
-            .saturation(targeted ? 1 : 0)
-            .opacity(targeted ? (active.isEmpty ? 0.55 : 1) : 0.24)
-            .frame(width: 30, height: 30)
-            .background(
-              selected ? Color.primary.opacity(0.085) : Color.clear,
-              in: Circle()
-            )
-            .contentShape(Circle())
-        }.buttonStyle(.plain)
-          .accessibilityLabel("发送给 " + model.rawValue)
-          .accessibilityValue(selected ? "仅此模型" : (targeted ? "与另一位一起" : "未选中"))
-          .help(tip)
+    let isolated = !room.discussion.sharing
+    return HStack(spacing: 0) {
+      recipientButton(.gpt, active: active, single: single)
+      ZStack {
+        if isolated {
+          Capsule()
+            .fill(Color.primary.opacity(0.38))
+            .frame(width: 2, height: 18)
+            .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.6)))
+        }
       }
+      .frame(width: 8, height: 24)
+      .accessibilityHidden(true)
+      recipientButton(.gemini, active: active, single: single)
     }
     .padding(3)
     .frame(height: composerHeaderHeight)
     .background(
-      Color.primary.opacity(active.isEmpty ? 0.035 : 0.055),
+      Color.primary.opacity(active.isEmpty ? 0.04 : 0.055),
       in: Capsule()
     )
     .overlay(
-      Capsule().strokeBorder(Color.primary.opacity(active.isEmpty ? 0.06 : 0.10))
+      Capsule().strokeBorder(Color.primary.opacity(active.isEmpty ? 0.07 : 0.10))
     )
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: active)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isolated)
   }
   private var sendKey: some View {
     let enabled = room.canSend
@@ -1304,36 +1302,58 @@ struct RoomView: View {
         .fixedSize().offset(x: 13, y: -CGFloat(19 + 41 * q.options.count))
     }
   }
-  private func toggleSharing() {
-    room.toggleSharing()
+  private func setSharing(_ enabled: Bool) {
+    if room.discussion.sharing != enabled { room.toggleSharing() }
     editing = true
   }
 
-  private var sharingButton: some View {
+  private func sharingSegment(_ title: String, selected: Bool, hint: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.system(size: 13, weight: selected ? .medium : .regular))
+        .foregroundStyle(selected ? Color.primary : Color.secondary)
+        .padding(.horizontal, 11)
+        .frame(height: 30)
+        .background {
+          if selected {
+            Capsule().fill(paper)
+              .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+              .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+          }
+        }
+        .contentShape(Capsule())
+    }.buttonStyle(.plain)
+      .accessibilityLabel(title)
+      .accessibilityAddTraits(selected ? .isSelected : [])
+      .help(hint)
+  }
+
+  private var sharingSwitch: some View {
     let on = room.discussion.sharing
-    let hint = on
-      ? "一起问。点击切换到分别问，右键可预览共享记录。"
-      : "分别问。重新开启共享后，下次提问会补上此前未共享的消息，右键可预览。"
-    return Button(action: toggleSharing) {
-      SharingGlyph(progress: on ? 1 : 0, size: 32)
-        .animation(reduceMotion ? nil : .linear(duration: 0.45), value: on)
-    }.buttonStyle(ComposerButtonStyle(size: composerHeaderHeight)).fixedSize()
-      .help(hint).accessibilityLabel("共享对话")
-      .accessibilityValue(on ? "已开启" : "已关闭").accessibilityHint(hint)
-      .popover(isPresented: $previewing, arrowEdge: .bottom) {
-        SharingPreview(discussion: room.discussion,
-          target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
-          .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
-      }
-      .contextMenu {
-        Button("共享预览…") { previewing = true }
-      }
+    return HStack(spacing: 2) {
+      sharingSegment("共享", selected: on,
+        hint: "共享对话记录，两位模型可以看到彼此的回答。右键可预览共享记录。") { setSharing(true) }
+      sharingSegment("隔离", selected: !on,
+        hint: "隔离对话记录，提问时不附带另一方的消息。切回共享后下次提问会补发。") { setSharing(false) }
+    }
+    .padding(3)
+    .frame(height: composerHeaderHeight)
+    .background(Color.primary.opacity(0.055), in: Capsule())
+    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: on)
+    .popover(isPresented: $previewing, arrowEdge: .bottom) {
+      SharingPreview(discussion: room.discussion,
+        target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
+        .modifier(ReplyFileLinks(roots: room.independent?.roots ?? []))
+    }
+    .contextMenu {
+      Button("共享预览…") { previewing = true }
+    }
   }
   private var composerHeader: some View {
     HStack(spacing: 10) {
       recipientPicker
-      Rectangle().fill(Color.primary.opacity(0.11)).frame(width: 1, height: 18)
-      sharingButton
+      sharingSwitch
       Spacer(minLength: 0)
     }.padding(.horizontal, 4)
   }
@@ -1469,7 +1489,7 @@ struct RoomView: View {
     }.background(paper)
       .onAppear { editing = true }
       .onRelayCommand { action in
-        if action == .sharing { toggleSharing() }
+        if action == .sharing { setSharing(!room.discussion.sharing) }
         if action == .preview { previewing.toggle() }
       }
       .onChange(of: room.focusDraft) { _, requested in
