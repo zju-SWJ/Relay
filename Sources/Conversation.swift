@@ -86,6 +86,7 @@ private struct ReceiptButton: View {
   private var title: String {
     let subject = supplement ? "最新补充" : "这条回答"
     if receipt.confirmed { return "\(name) 已收到\(subject)" }
+    if receipt.inFlight { return "已随本轮发给 \(name)，等待回复" }
     if receipt.questionID != nil { return "等待 \(name) 确认收到\(subject)" }
     if !room.discussion.sharing { return "共享已关闭，\(subject)尚未发给 \(name)" }
     return "下次问 \(name) 时会附上\(subject)"
@@ -100,7 +101,7 @@ private struct ReceiptButton: View {
           cg.translateBy(x: size.width / 2, y: size.height / 2)
           let scale = size.height / 48
           cg.scaleBy(x: scale, y: scale)
-          RelayMark.draw(in: cg, progress: 0, tint: receipt.confirmed ? nil : gray,
+          RelayMark.draw(in: cg, progress: 0, tint: receipt.delivered ? nil : gray,
             single: receipt.target == .gpt ? .left : .right)
         }
       }.frame(width: 16, height: 17)
@@ -117,7 +118,8 @@ private struct ReceiptButton: View {
             let item = room.discussion.lines.first(where: { $0.id == id })
           {
             Divider()
-            Text(receipt.confirmed ? "随这次提问送达" : "本次提问").font(.caption).foregroundStyle(.secondary)
+            Text(receipt.confirmed ? "随这次提问送达" : (receipt.inFlight ? "随本次提问发出" : "本次提问"))
+              .font(.caption).foregroundStyle(.secondary)
             Text(verbatim: item.text).lineLimit(6).textSelection(.enabled)
           }
         }.frame(width: 270, alignment: .leading).padding(16)
@@ -588,8 +590,8 @@ private extension View {
     overlay {
       if let receipt {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
-          .strokeBorder(Color.primary.opacity(receipt.confirmed ? 0.105 : 0.24),
-            style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.confirmed ? [] : [4, 4]))
+          .strokeBorder(Color.primary.opacity(receipt.delivered ? 0.105 : 0.24),
+            style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.delivered ? [] : [4, 4]))
           .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
           .accessibilityHidden(true).allowsHitTesting(false)
       }

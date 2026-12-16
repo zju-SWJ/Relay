@@ -159,6 +159,30 @@ for width in [340.0, 720.0] {
   }, "表格与前后段落共用同一选区")
 }
 do {
+  let panel = RelayWindow(title: "并排公式高度")
+  var shortHeight: CGFloat = 0
+  var tallHeight: CGFloat = 0
+  let formula = "上文\n\n$$q^*(y \\mid x) \\propto p_{\\text{new}}(y \\mid x)\\,\\exp\\!\\bigl(\\alpha\\,\\Delta_{\\text{src}}(y \\mid x)\\bigr), \\quad \\text{且只在目标自身轨迹 } s \\sim p_{\\text{new}}(\\cdot \\mid x) \\text{ 上监督。}$$\n\n下文"
+  let tall = Array(repeating: "较长一栏的一行正文，用来制造并排高度差。", count: 24).joined(separator: "\n\n")
+  let view = ScrollView {
+    HStack(alignment: .top, spacing: 64) {
+      ResponseBody(text: tall)
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { tallHeight = $0 }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+      ResponseBody(text: formula)
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { shortHeight = $0 }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+    }.padding(40)
+  }.frame(width: 960, height: 640)
+  panel.contentView = NSHostingView(rootView: view)
+  panel.alphaValue = 0
+  panel.setContentSize(NSSize(width: 960, height: 640))
+  panel.orderFront(nil)
+  defer { panel.orderOut(nil) }
+  check(waitUntil { tallHeight > 400 && shortHeight > 60 }, "并排公式视图完成布局")
+  check(shortHeight < 200 && tallHeight - shortHeight > 250, "较矮一栏的块级公式不被另一栏高度拉伸")
+}
+do {
   let room = Room(independent: mockConfig)
   let panel = RelayWindow(title: "选区引用")
   let line = DiscussionLine("GPT", "这段文字是回答")

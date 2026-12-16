@@ -294,6 +294,7 @@ struct ResponseBody: View, Equatable {
           Overflow { state in
             formula.template.frame(minWidth: state.containerWidth).accessibilityLabel(raw)
           }
+          .fixedSize(horizontal: false, vertical: true)
         }
       }
     }

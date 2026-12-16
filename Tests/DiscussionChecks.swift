@@ -686,17 +686,32 @@ receipts.finish(race[1], reply: "后完成")
 check(stillUnconfirmed(nil), "另一端晚回复不冒充回执")
 let verify = receipts.discussion.begin([.gemini], "你同意吗？")[0]
 receipts.pending[.gemini] = Pending(question: verify)
-check(stillUnconfirmed(verify.line.id), "发送中仍未确认")
+check(stillUnconfirmed(verify.line.id) && receipts.receipt(for: quick)?.inFlight == false
+  && receipts.receipt(for: quick)?.delivered == false, "发送中仍未确认也不提前着色")
 receipts.received(verify)
-check(stillUnconfirmed(verify.line.id), "仅提交不算确认")
+check(stillUnconfirmed(verify.line.id) && receipts.receipt(for: quick)?.inFlight == true
+  && receipts.receipt(for: quick)?.delivered == true, "收到后在途着色但不算最终确认")
 receipts.pause(.gemini, "暂停")
-check(stillUnconfirmed(verify.line.id), "暂停仍未确认")
+check(stillUnconfirmed(verify.line.id) && receipts.receipt(for: quick)?.inFlight == false
+  && receipts.receipt(for: quick)?.delivered == false, "暂停后退回灰虚线且仍未确认")
 receipts.skip(.gemini)
-check(stillUnconfirmed(nil), "跳过不保留错误的提问关联")
+check(stillUnconfirmed(nil) && receipts.receipt(for: quick)?.delivered == false, "跳过不保留错误的提问关联")
+let dual = receipts.discussion.begin(Participant.allCases, "一起看")
+for q in dual { receipts.pending[q.target] = Pending(question: q) }
+receipts.received(dual[0])
+check(receipts.receipt(for: quick)?.inFlight == false && receipts.receipt(for: quick)?.delivered == false,
+  "双问里另一方先确认不会提前点亮尚未确认的接收方")
+receipts.received(dual[1])
+check(receipts.receipt(for: quick)?.inFlight == true && receipts.receipt(for: quick)?.delivered == true,
+  "接收方自身确认收到后立即点亮")
+receipts.stopJob(.gemini)
+check(stillUnconfirmed(nil) && receipts.receipt(for: quick)?.delivered == false, "中途停止退回灰虚线以便下次补发")
+receipts.pending[.gpt] = nil
 let retry = receipts.discussion.begin([.gemini], "再看一次")[0]
 receipts.finish(retry, reply: "复核完毕")
 let verified = receipts.receipt(for: receipts.discussion.lines.first { $0.id == quick.id }!)
-check(verified?.confirmed == true && verified?.questionID == retry.line.id, "实际收到对应回复后才确认")
+check(verified?.confirmed == true && verified?.inFlight == false && verified?.delivered == true
+  && verified?.questionID == retry.line.id, "实际收到对应回复后才确认")
 let onceMore = receipts.discussion.begin([.gemini], "继续")[0]
 check(!onceMore.shared.contains(quick.id) && !onceMore.prompt.contains("先完成"), "已经附上且收到回复的内容不会重复")
 receipts.finish(onceMore, reply: "补充")

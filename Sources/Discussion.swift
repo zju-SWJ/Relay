@@ -526,7 +526,9 @@ extension Pair {
 struct Receipt {
   let target: Participant
   let confirmed: Bool
+  let inFlight: Bool
   let questionID: UUID?
+  var delivered: Bool { confirmed || inFlight }
 }
 
 // Streaming progress is read by LiveActivity. A phase change should not rewrite the
@@ -587,6 +589,7 @@ struct Pending {
     nonmutating set { _phase.preview = newValue }
   }
   func resetActivity() { _phase.reset() }
+  var received = false
   var paused: String?
   var resumeFailure: CLIJob.ResumeFailure?
   var setting: String?
@@ -786,10 +789,13 @@ struct MentionQuery: Equatable {
     guard let author = Participant(rawValue: line.speaker) else { return nil }
     let peer = author.peer
     let confirmed = discussion.didReceive(line.id, peer)
-    let question = pending[peer]?.question
-    let currentID = question?.shared.contains(line.id) == true ? question?.line.id : nil
+    let slot = pending[peer]
+    let carrying = slot?.question.shared.contains(line.id) == true
+    let currentID = carrying ? slot?.question.line.id : nil
+    let inFlight = !confirmed && carrying && slot?.received == true && slot?.paused == nil
     return Receipt(
-      target: peer, confirmed: confirmed, questionID: confirmed ? line.sentWith : currentID)
+      target: peer, confirmed: confirmed, inFlight: inFlight,
+      questionID: confirmed ? line.sentWith : currentID)
   }
 
   var awaitingReceipt: Bool {
@@ -853,6 +859,7 @@ struct MentionQuery: Equatable {
   func received(_ q: Question, session: String? = nil, setting: String? = nil) {
     if let session { sessions[q.target] = session }
     if let setting { pending[q.target]?.setting = setting }
+    pending[q.target]?.received = true
     if pending[q.target]?.phase == .sending { pending[q.target]?.phase = .waiting }
     discussion.confirm(q)
     groups.save(self)
