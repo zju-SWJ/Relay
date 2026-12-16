@@ -1204,6 +1204,48 @@ struct RoomView: View {
       Text(room.notice).font(.callout).foregroundStyle(.secondary)
     }
   }
+  private var recipientPicker: some View {
+    let explicit = room.explicitRecipients
+    let active = room.recipients
+    let single = explicit.count == 1 ? explicit.first : nil
+    return HStack(spacing: 2) {
+      ForEach(Participant.allCases, id: \.self) { model in
+        let targeted = active.isEmpty || active.contains(model)
+        let selected = single == model
+        let tip =
+          selected
+          ? "仅发给 \(model.rawValue)，点击改为问两位"
+          : "仅发给 \(model.rawValue)"
+            + (room.pending[model] != nil ? "（正在回复）" : "")
+        Button {
+          room.toggleRecipient(model)
+          editing = true
+        } label: {
+          Face(model: model, size: 16)
+            .saturation(targeted ? 1 : 0)
+            .opacity(targeted ? (active.isEmpty ? 0.55 : 1) : 0.24)
+            .frame(width: 28, height: 28)
+            .background(
+              selected ? Color.primary.opacity(0.085) : Color.clear,
+              in: Circle()
+            )
+            .contentShape(Circle())
+        }.buttonStyle(.plain)
+          .accessibilityLabel("发送给 " + model.rawValue)
+          .accessibilityValue(selected ? "仅此模型" : (targeted ? "与另一位一起" : "未选中"))
+          .help(tip)
+      }
+    }
+    .padding(3)
+    .background(
+      Color.primary.opacity(active.isEmpty ? 0.03 : 0.05),
+      in: Capsule()
+    )
+    .overlay(
+      Capsule().strokeBorder(Color.primary.opacity(active.isEmpty ? 0.05 : 0.09))
+    )
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
+  }
   private var sendKey: some View {
     let enabled = room.canSend
     let selected = Participant.allCases.filter { room.recipients.contains($0) }
@@ -1368,6 +1410,7 @@ struct RoomView: View {
           attachButton
           sharingButtons
           Spacer(minLength: 0)
+          recipientPicker
           sendKey
         }
       }

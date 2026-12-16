@@ -143,6 +143,27 @@ let withHistory = Room(fixture, [DiscussionLine("GPT", "上文")])
 check(!withHistory.canSend, "有内容但没点名")
 withHistory.input = "@Gemini "
 check(withHistory.canSend, "只点名允许接话")
+do {
+  let picker = Room(fixture, [])
+  picker.toggleRecipient(.gpt)
+  check(picker.input == "@GPT " && picker.explicitRecipients == [.gpt] && picker.focusDraft, "空草稿点选模型预填点名")
+  picker.toggleRecipient(.gpt)
+  check(picker.input.isEmpty && picker.explicitRecipients.isEmpty, "再次点选恢复默认")
+  picker.input = "第一行\n第二行 "
+  picker.toggleRecipient(.gpt)
+  check(picker.input == "@GPT 第一行\n第二行 " && picker.recipients == [.gpt], "点选只发一方并保留正文与尾部空格")
+  picker.toggleRecipient(.gemini)
+  check(picker.input == "@Gemini 第一行\n第二行 " && picker.recipients == [.gemini], "点选另一方直接替换点名")
+  picker.toggleRecipient(.gemini)
+  check(picker.input == "第一行\n第二行 " && picker.recipients == Set(Participant.allCases), "取消单选恢复问两位")
+  picker.input = "@GPT @Gemini 复核"
+  picker.toggleRecipient(.gpt)
+  check(picker.input == "@GPT 复核" && picker.recipients == [.gpt], "双点名切单选移除另一方点名")
+  picker.input = "@G"
+  check(picker.suggestion != nil, "输入前缀打开候选")
+  picker.toggleRecipient(.gemini)
+  check(picker.input == "@Gemini " && picker.suggestion == nil && picker.recipients == [.gemini], "候选中点击图标直接补全")
+}
 let stamp = ui.pending[.gemini]?.token
 ui.pauseReading(.gemini)
 check(ui.pending[.gemini]?.token != stamp && ui.pending[.gemini]?.paused != nil, "旧轮询失效")

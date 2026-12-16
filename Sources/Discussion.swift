@@ -741,6 +741,35 @@ struct MentionQuery: Equatable {
     let explicit = explicitRecipients
     return explicit.isEmpty && (!parsed.body.isEmpty || !attachments.isEmpty || !draftQuotes.isEmpty) ? Set(Participant.allCases) : explicit
   }
+  // Toggle a single explicit @mention while preserving the rest of the draft.
+  func toggleRecipient(_ model: Participant) {
+    if suggestion != nil {
+      complete(model)
+      focusDraft = true
+      return
+    }
+    var remaining = input[...]
+    while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
+    while remaining.first == "@" || remaining.first == "＠" {
+      guard
+        let name = Participant.allCases.first(where: { candidate in
+          let n = candidate.rawValue.count + 1
+          let following = remaining.dropFirst(n).first
+          return remaining.prefix(n).dropFirst().lowercased() == candidate.rawValue.lowercased()
+            && following.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } != true
+        })
+      else { break }
+      remaining = remaining.dropFirst(name.rawValue.count + 1)
+      while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
+    }
+    let body = String(remaining)
+    if explicitRecipients == [model] {
+      input = body
+    } else {
+      input = "@" + model.rawValue + " " + body
+    }
+    focusDraft = true
+  }
   var incompleteAddress: Bool { parsed.body.first == "@" || parsed.body.first == "＠" }
   func updateMention(caret: Int? = nil) {
     let value = MentionQuery(input, caret: caret)
