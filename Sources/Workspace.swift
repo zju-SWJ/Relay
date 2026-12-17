@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 extension Notification.Name { static let relayCommand = Notification.Name("RelayCommand") }
@@ -87,8 +88,87 @@ extension GroupHistory {
   }
 }
 
+// Animate the running dot in Core Animation so the sidebar never ticks SwiftUI's ViewGraph.
+private struct PulsingRunningDot: NSViewRepresentable {
+  let animating: Bool
+
+  final class DotView: NSView {
+    private static let pulseKey = "relay.sidebar.running.pulse"
+    private var shouldAnimate = false
+
+    override init(frame frameRect: NSRect) {
+      super.init(frame: frameRect)
+      wantsLayer = true
+      setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+      guard let layer else { return }
+      layer.cornerRadius = min(bounds.width, bounds.height) / 2
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer.backgroundColor = NSColor.systemGreen.cgColor
+      }
+    }
+
+    func configure(animating: Bool) {
+      if shouldAnimate != animating {
+        shouldAnimate = animating
+        syncAnimation()
+      }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      needsDisplay = true
+      syncAnimation()
+    }
+
+    private func syncAnimation() {
+      wantsLayer = true
+      guard let layer else { return }
+      if shouldAnimate, window != nil {
+        if layer.animation(forKey: Self.pulseKey) == nil {
+          let pulse = CABasicAnimation(keyPath: "opacity")
+          pulse.fromValue = 1.0
+          pulse.toValue = 0.25
+          pulse.duration = 0.9
+          pulse.autoreverses = true
+          pulse.repeatCount = .infinity
+          pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          pulse.isRemovedOnCompletion = false
+          layer.add(pulse, forKey: Self.pulseKey)
+        }
+      } else {
+        layer.removeAnimation(forKey: Self.pulseKey)
+      }
+    }
+  }
+
+  func makeNSView(context: Context) -> DotView {
+    let view = DotView()
+    view.configure(animating: animating)
+    return view
+  }
+
+  func updateNSView(_ view: DotView, context: Context) {
+    view.configure(animating: animating)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: DotView, context: Context) -> CGSize? {
+    CGSize(width: 7, height: 7)
+  }
+
+  static func dismantleNSView(_ view: DotView, coordinator: ()) {
+    view.layer?.removeAllAnimations()
+  }
+}
+
 private struct RoomActivity: View {
   let room: Room
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var body: some View {
     if !room.pending.isEmpty {
       if room.waitingForChoice != nil {
@@ -96,7 +176,9 @@ private struct RoomActivity: View {
       } else if room.pending.values.allSatisfy({ $0.paused != nil }) {
         Image(systemName: "pause.circle").foregroundStyle(.secondary).help("已暂停")
       } else {
-        Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+        PulsingRunningDot(animating: !reduceMotion)
+          .frame(width: 7, height: 7)
+          .accessibilityElement(children: .ignore)
           .accessibilityLabel("正在回复").help("正在回复")
       }
     } else if let next = room.followUps.min(by: { $0.due < $1.due }) {
