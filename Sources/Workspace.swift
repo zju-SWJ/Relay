@@ -242,18 +242,21 @@ struct Workspace: View {
   }
   @State private var hidden = false
   @State private var drawer = false
+  @State private var showArchived = false
   @State private var editingModels: ModelSettingsTarget?
   @State private var resizing = false
   @Environment(\.colorScheme) private var scheme
   @FocusState private var searchFocus: SearchField?
   private var key: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var recent: [GroupHistory.Entry] {
+  private var matchingEntries: [GroupHistory.Entry] {
     let filtered = history.entries.values.filter {
       key.isEmpty || $0.title.localizedCaseInsensitiveContains(key)
         || $0.folders.contains { $0.lastPathComponent.localizedCaseInsensitiveContains(key) }
     }
     return filtered.sorted { $0.date > $1.date }
   }
+  private var recent: [GroupHistory.Entry] { matchingEntries.filter { !$0.archived } }
+  private var archived: [GroupHistory.Entry] { matchingEntries.filter(\.archived) }
   private func open(_ action: () -> Void) {
     searchFocus = nil
     drawer = false
@@ -281,6 +284,9 @@ struct Workspace: View {
   @ViewBuilder private func actions(_ entry: GroupHistory.Entry) -> some View {
     Button("模型与思考强度…") { editModels(entry) }
     Button("重命名…") { history.editTitle(entry) }
+    Button(entry.archived ? "取消归档" : "归档") {
+      history.setArchived(entry.id, !entry.archived)
+    }
     Divider()
     Button("删除对话…", role: .destructive) {
       if ask("删除这条对话？", entry.title + "\n将停止这场对话的任务并删除本机记录。两端的会话仍会保留。", confirm: "删除") {
@@ -298,24 +304,51 @@ struct Workspace: View {
       rows()
     }
   }
+  @ViewBuilder private func entryRow(_ entry: GroupHistory.Entry) -> some View {
+    ChatRow(
+      title: entry.title, folder: entry.folderLabel,
+      unread: history.unread.contains(entry.id), hasUpdate: entry.hasUpdate,
+      selected: history.active?.id == entry.id, room: history.rooms[entry.id]
+    ) {
+      open { history.open(entry.id) }
+    } actions: {
+      actions(entry)
+    }.id(entry.id)
+  }
   private var list: some View {
     let request = SearchKey(text: key, limit: hitLimit, entries: history.entries.count)
     let matches = recent
+    let archivedMatches = archived
     return ScrollViewReader { reader in
       ScrollView {
         LazyVStack(spacing: 16) {
           if !matches.isEmpty {
             section("最近对话") {
-              ForEach(matches) { entry in
-                ChatRow(
-                  title: entry.title, folder: entry.folderLabel,
-                  unread: history.unread.contains(entry.id), hasUpdate: entry.hasUpdate,
-                  selected: history.active?.id == entry.id, room: history.rooms[entry.id]
-                ) {
-                  open { history.open(entry.id) }
-                } actions: {
-                  actions(entry)
-                }.id(entry.id)
+              ForEach(matches) { entryRow($0) }
+            }
+          }
+          if !archivedMatches.isEmpty {
+            if key.isEmpty {
+              VStack(alignment: .leading, spacing: 2) {
+                Button {
+                  showArchived.toggle()
+                } label: {
+                  HStack(spacing: 6) {
+                    Image(systemName: showArchived ? "chevron.down" : "chevron.right")
+                      .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                    Text("已归档（\(archivedMatches.count)）")
+                      .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Spacer()
+                  }.foregroundStyle(.secondary).frame(height: 24).padding(.horizontal, 11)
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if showArchived {
+                  ForEach(archivedMatches) { entryRow($0) }
+                }
+              }
+            } else {
+              section("已归档") {
+                ForEach(archivedMatches) { entryRow($0) }
               }
             }
           }
@@ -340,7 +373,7 @@ struct Workspace: View {
                 Button("显示更多结果") { hitLimit += 50 }.buttonStyle(.link)
               }
             }
-          } else if matches.isEmpty {
+          } else if matches.isEmpty && archivedMatches.isEmpty {
             Text(key.isEmpty ? "还没有对话" : "没有匹配结果").foregroundStyle(.secondary).padding(.top, 20)
           }
         }.padding(.horizontal, 12).padding(.vertical, 12)
@@ -476,6 +509,11 @@ struct Workspace: View {
             .frame(maxHeight: .infinity)
             .overlay { TitleDragArea() }
           folderControl(entry)
+          if entry.archived {
+            Label("已归档", systemImage: "archivebox")
+              .font(.system(size: 12)).foregroundStyle(.secondary)
+              .fixedSize()
+          }
           TitleDragArea().frame(minWidth: 2, maxWidth: .infinity, maxHeight: .infinity)
         }.frame(maxHeight: .infinity)
         findButton
@@ -548,7 +586,10 @@ struct Workspace: View {
       .onChange(of: narrow) { _, _ in drawer = false }
       .onChange(of: history.active?.id) { _, id in
         finding = false
-        if let id, let entry = history.entries[id], !recent.contains(entry) { query = "" }
+        if let id, let entry = history.entries[id] {
+          if entry.archived { showArchived = true }
+          if !matchingEntries.contains(entry) { query = "" }
+        }
       }
       .onRelayCommand { action in
         switch action {
