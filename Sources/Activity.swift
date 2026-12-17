@@ -523,39 +523,41 @@ struct LiveActivity: View {
       if slot.paused == nil {
         StreamingBody(slot: slot)
       }
-      if let message = slot.paused {
-        Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        HStack(spacing: 16) {
-          if let failure = slot.resumeFailure {
-            Button("重试 " + model.rawValue) { if active { room.retry(model) } }
-              .help("仅向原会话重新发送这条问题")
-            if failure.canFork {
-              Button("从这里分支") { if active { room.retry(model, fork: true) } }
-                .help("带上已有记录，在新分支发送原问题。后续消息留在分支中，工作文件夹不变。")
+      Group {
+        if let message = slot.paused {
+          Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          HStack(spacing: 16) {
+            if let failure = slot.resumeFailure {
+              Button("重试 " + model.rawValue) { if active { room.retry(model) } }
+                .help("仅向原会话重新发送这条问题")
+              if failure.canFork {
+                Button("从这里分支") { if active { room.retry(model, fork: true) } }
+                  .help("带上已有记录，在新分支发送原问题。后续消息留在分支中，工作文件夹不变。")
+              }
             }
-          }
-          Button("关闭提示") { if active { room.skip(model) } }
-        }.buttonStyle(.link)
-      } else if let choice = slot.choice {
-        Label(choice.prompt.permission == nil ? "等你选择" : "等你授权", systemImage: "hand.raised")
-          .foregroundStyle(.secondary)
-      } else {
-        HStack(spacing: 8) {
-          PulsingPhaseIcon(symbolName: slot.phase.icon, animating: !reduceMotion)
-            .frame(width: 18, height: 18).accessibilityHidden(true)
-          Text(slot.phase.rawValue)
-          ElapsedTimeLabel(token: slot.token) { slot.elapsed }
-          Button {
-            guard active, room.pending[model]?.choice == nil else { return }
-            room.stopJob(model)
-          } label: {
-            Image(systemName: "stop.circle")
-              .font(.system(size: 16)).frame(width: 26, height: 26).contentShape(Rectangle())
-          }.buttonStyle(.plain)
-            .accessibilityLabel("停止 " + model.rawValue)
-            .help("停止 " + model.rawValue + " 本轮回复")
-        }.foregroundStyle(.secondary)
-      }
-    }.font(.system(size: 14)).frame(maxWidth: .infinity, alignment: .leading)
+            Button("关闭提示") { if active { room.skip(model) } }
+          }.buttonStyle(.link)
+        } else if let choice = slot.choice {
+          Label(choice.prompt.permission == nil ? "等你选择" : "等你授权", systemImage: "hand.raised")
+            .foregroundStyle(.secondary)
+        } else {
+          HStack(spacing: 8) {
+            PulsingPhaseIcon(symbolName: slot.phase.icon, animating: !reduceMotion)
+              .frame(width: 18, height: 18).accessibilityHidden(true)
+            Text(slot.phase.rawValue)
+            ElapsedTimeLabel(token: slot.token) { slot.elapsed }
+            Button {
+              guard active, room.pending[model]?.choice == nil else { return }
+              room.stopJob(model)
+            } label: {
+              Image(systemName: "stop.circle")
+                .font(.system(size: 16)).frame(width: 26, height: 26).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+              .accessibilityLabel("停止 " + model.rawValue)
+              .help("停止 " + model.rawValue + " 本轮回复")
+          }.foregroundStyle(.secondary)
+        }
+      }.font(.system(size: 14))
+    }.frame(maxWidth: .infinity, alignment: .leading)
   }
 }
