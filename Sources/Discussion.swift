@@ -113,9 +113,6 @@ struct Discussion: Codable {
   }
   private(set) var unconfirmed = Set<UUID>()
   var hasContext: Bool { lines.contains { !unconfirmed.contains($0.id) } }
-  func canContinue(_ targets: Set<Participant>) -> Bool {
-    sharing ? hasContext : targets.allSatisfy { delivered[$0]?.isEmpty == false }
-  }
   mutating func confirm(_ q: Question) { unconfirmed.remove(q.line.id) }
   mutating func discard(_ q: Question) {
     guard unconfirmed.remove(q.line.id) != nil else { return }
@@ -675,7 +672,7 @@ struct MentionQuery: Equatable {
     let to = recipients
     return loadingFiles == 0 && !awaitingReceipt && suggestion == nil && !incompleteAddress && !to.isEmpty
       && to.allSatisfy { pending[$0] == nil }
-      && (!draftQuotes.isEmpty || !attachments.isEmpty || !parsed.body.isEmpty || discussion.canContinue(to))
+      && (!draftQuotes.isEmpty || !attachments.isEmpty || !parsed.body.isEmpty)
   }
   func send() {
     guard canSend else { return }

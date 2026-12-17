@@ -69,7 +69,9 @@ check(ui.canSend && ui.recipients == [.gpt], "另一位仍可问")
 let withHistory = makeRoom([DiscussionLine("GPT", "上文")])
 check(!withHistory.canSend, "有内容但没点名")
 withHistory.input = "@Gemini "
-check(withHistory.canSend, "只点名允许接话")
+check(!withHistory.canSend, "纯点名无正文、引用或附件时不能发送")
+withHistory.draftQuotes = [ReplyQuote(sourceID: withHistory.discussion.lines[0].id, author: .gpt, text: "上文")]
+check(withHistory.canSend, "点名带引用允许发送")
 do {
   let picker = makeRoom()
   picker.setRecipient(.gpt)
