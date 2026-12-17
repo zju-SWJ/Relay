@@ -4,6 +4,7 @@ struct GroupRecord: Codable {
   let id: UUID
   let date: Date
   var customTitle: String?
+  var archived: Bool?
   var config: IndependentConfig
   let discussion: Discussion
   let sessions: [Participant: String]
@@ -20,6 +21,7 @@ struct GroupRecord: Codable {
     config = room.independent
     date = room.lastActivity
     customTitle = room.customTitle
+    archived = room.archived ? true : nil
     discussion = room.discussion
     sessions = room.sessions
     draft = room.input
@@ -52,6 +54,7 @@ struct GroupRecord: Codable {
     let room = Room(independent: config, id: id)
     room.lastActivity = date
     room.customTitle = customTitle
+    room.archived = archived == true
     room.discussion = discussion
     room.sessions = sessions
     room.followUps = followUps ?? []
@@ -148,10 +151,12 @@ final class GroupHistory: ObservableObject {
     let date: Date
     let folders: [URL]
     let hasUpdate: Bool
+    let archived: Bool
     init(_ record: GroupRecord) {
       id = record.id
       title = record.title
       hasUpdate = record.discussion.unreadFollowUps?.isEmpty == false
+      archived = record.archived == true
       date = record.date
       folders = [record.config.directory] + (record.config.additional ?? [])
     }
@@ -194,7 +199,8 @@ final class GroupHistory: ObservableObject {
           room.armFollowUps()
         }
         entries.merge(found.filter { !deleted.contains($0.key) }) { current, _ in current }
-        if active == nil, loading == nil, let entry = entries.values.max(by: { $0.date < $1.date })
+        if active == nil, loading == nil,
+          let entry = entries.values.filter({ !$0.archived }).max(by: { $0.date < $1.date })
         {
           open(entry.id)
         }
@@ -233,7 +239,7 @@ final class GroupHistory: ObservableObject {
   }
 
   func markUnread(_ room: Room) {
-    guard entries[room.id] != nil, !isViewing(room) else { return }
+    guard let entry = entries[room.id], !entry.archived, !isViewing(room) else { return }
     if unread.insert(room.id).inserted { updateBadges() }
   }
 
@@ -298,7 +304,7 @@ final class GroupHistory: ObservableObject {
     let entry = Entry(record)
     if entries[record.id] != entry { entries[record.id] = entry }
     if record.discussion.lines.isEmpty && record.draft.isEmpty && record.draftQuote == nil && record.files == nil && record.sessions.isEmpty
-      && room.loadingFiles == 0 && record.customTitle == nil && active !== room
+      && room.loadingFiles == 0 && record.customTitle == nil && record.archived != true && active !== room
     {
       forget(room.id)
       return
@@ -346,6 +352,40 @@ final class GroupHistory: ObservableObject {
       entries[id] = updated
       if loading == id { open(id) }
     } catch { ask("无法重命名", error.localizedDescription) }
+  }
+  func setArchived(_ id: UUID, _ value: Bool) {
+    guard entries[id] != nil else { return }
+    if let room = rooms[id] {
+      guard room.archived != value else { return }
+      room.archived = value
+      if value { clearUnread(id) }
+      save(room)
+    } else {
+      do {
+        let updated = try io.sync { () -> Entry in
+          var record = try storage.read(id)
+          record.archived = value ? true : nil
+          try storage.save(record)
+          return Entry(record)
+        }
+        entries[id] = updated
+        if value { clearUnread(id) }
+        if loading == id { open(id) }
+      } catch {
+        ask(value ? "无法归档" : "无法取消归档", error.localizedDescription)
+        return
+      }
+    }
+    if value && active?.id == id {
+      if let next = entries.values.filter({ !$0.archived && $0.id != id }).max(by: { $0.date < $1.date }) {
+        open(next.id)
+      } else {
+        let previous = active
+        bookmarks[id] = previous?.readingPosition
+        active = nil
+        if let previous { save(previous) }
+      }
+    }
   }
   func config(for id: UUID) throws -> IndependentConfig {
     if let room = rooms[id] { return room.independent }

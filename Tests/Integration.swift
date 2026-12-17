@@ -1107,4 +1107,35 @@ do {
   check(!groups.unread.contains(bg.id), "删除对话同时清理未读标记")
   groups.forget(fg.id)
 }
+do {
+  // Gemini transient Authentication required errors auto-retry with a fresh agy acp process (up to 2 retries).
+  let authFile = base.appendingPathComponent("gemini-auth-fails")
+  try Data().write(to: releaseFile)
+  defer {
+    try? FileManager.default.removeItem(at: authFile)
+    try? FileManager.default.removeItem(at: releaseFile)
+  }
+  try "2".write(to: authFile, atomically: true, encoding: .utf8)
+  let r = Room(independent: mockConfig)
+  groups.select(r)
+  r.input = "@Gemini 首次短暂认证失败"
+  r.send()
+  check(waitUntil { r.pending.isEmpty } && r.discussion.lines.last?.speaker == "Gemini",
+    "Gemini 建连遇到 2 次瞬时认证失败后自动重启进程重试成功")
+  let savedSession = r.sessions[.gemini]!
+  try "2".write(to: authFile, atomically: true, encoding: .utf8)
+  r.input = "@Gemini 续聊短暂认证失败"
+  r.send()
+  check(waitUntil { r.pending.isEmpty } && r.sessions[.gemini] == savedSession
+    && r.discussion.lines.filter({ $0.speaker == "Gemini" }).count == 2,
+    "Gemini 续聊瞬时认证失败自动重试并保留原会话不分叉")
+  // Exhausting all 3 attempts pauses cleanly with a manual retry button.
+  try "5".write(to: authFile, atomically: true, encoding: .utf8)
+  r.input = "@Gemini 持续未登录"
+  r.send()
+  check(waitUntil { r.pending[.gemini]?.paused != nil }
+    && r.pending[.gemini]?.resumeFailure != nil,
+    "连续 3 次认证失败后暂停并提供手动重试按钮")
+  groups.forget(r.id)
+}
 print("Relay passed \(count) checks")

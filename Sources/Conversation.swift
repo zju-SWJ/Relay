@@ -568,6 +568,7 @@ struct ResponseGroup: Identifiable {
   }
   let id: ID
   var separate = false
+  var firstReply: Participant?
   var first: DiscussionLine?
   var second: DiscussionLine?
   var additions = [Participant: [DiscussionLine]]()
@@ -582,7 +583,12 @@ struct ResponseGroup: Identifiable {
   }
 
   var models: [Participant] {
-    Participant.allCases.filter { answer($0) != nil || waiting[$0] != nil }
+    let active = Participant.allCases.filter { answer($0) != nil || waiting[$0] != nil }
+    guard active.count == 2 else { return active }
+    if let lead = firstReply ?? first.flatMap({ Participant(rawValue: $0.speaker) }) {
+      return [lead, lead.peer]
+    }
+    return active
   }
 
   static func adjacentQuestion(_ rows: [Self], from row: ID?, forward: Bool) -> UUID? {
@@ -670,6 +676,7 @@ struct ResponseGroup: Identifiable {
         i += 2
       }
       group.separate = line.sharingAtSend == false
+      group.firstReply = line.firstReply
       rows.append(group)
     }
     return rows

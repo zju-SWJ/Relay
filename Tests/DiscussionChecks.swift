@@ -321,12 +321,54 @@ for i in 0...1 {
   test.accept(q[i], reply: "先到")
   let partial = ResponseGroup.make(test.lines).last!
   check(
-    partial.answer(q[i].target)?.text == "先到" && partial.answer(q[1 - i].target) == nil, "等待中固定列")
+    partial.answer(q[i].target)?.text == "先到" && partial.answer(q[1 - i].target) == nil, "等待中各自对应自身回答")
   test.accept(q[1 - i], reply: "后到")
   let completeGroup = ResponseGroup.make(test.lines).last!
   check(
     completeGroup.answer(.gpt)?.speaker == "GPT"
-      && completeGroup.answer(.gemini)?.speaker == "Gemini", "双答不换边")
+      && completeGroup.answer(.gemini)?.speaker == "Gemini", "双答各自归属正确")
+  check(completeGroup.models == [q[i].target, q[1 - i].target], "无流式预览时按先到者排在上方")
+}
+do {
+  let room = makeRoom()
+  let qs = room.discussion.begin([.gpt, .gemini], "谁先开口谁在上")
+  let gptQ = qs.first { $0.target == .gpt }!
+  let gemQ = qs.first { $0.target == .gemini }!
+  room.pending[.gpt] = Pending(question: gptQ)
+  room.pending[.gemini] = Pending(question: gemQ)
+  check(
+    ResponseGroup.make(room.discussion.lines, pending: room.pending).last?.models == [.gpt, .gemini],
+    "双问都未出正文时保持默认顺序")
+
+  room.recordFirstReply(.gemini, for: gemQ.line.id)
+  check(
+    ResponseGroup.make(room.discussion.lines, pending: room.pending).last?.models == [.gemini, .gpt],
+    "Gemini 先出正文时立刻置顶并锁定顺序")
+
+  final class Flag: @unchecked Sendable { var value = false }
+  let refreshed = Flag()
+  withObservationTracking {
+    _ = ResponseGroup.make(room.discussion.lines, pending: room.pending)
+  } onChange: { refreshed.value = true }
+  room.recordFirstReply(.gpt, for: gptQ.line.id)
+  room.recordFirstReply(.gemini, for: gemQ.line.id)
+  check(!refreshed.value, "顺序锁定后后续流式正文不重复触发历史重排")
+
+  room.finish(gptQ, reply: "GPT 后开口但先写完")
+  check(
+    ResponseGroup.make(room.discussion.lines, pending: room.pending).last?.models == [.gemini, .gpt],
+    "另一方提前写完时不打断正在阅读的上方回答")
+
+  room.finish(gemQ, reply: "Gemini 稍后收尾")
+  check(
+    ResponseGroup.make(room.discussion.lines, pending: room.pending).last?.models == [.gemini, .gpt],
+    "双方都完成后维持首开口顺序")
+
+  let encoded = try JSONEncoder().encode(room.discussion)
+  let decoded = try JSONDecoder().decode(Discussion.self, from: encoded)
+  check(
+    ResponseGroup.make(decoded.lines).last?.models == [.gemini, .gpt],
+    "重新加载持久化记录后顺序保持不变")
 }
 do {
   let panel = RelayWindow(title: "Relay", resizable: true)
@@ -1145,4 +1187,40 @@ do {
     "additionalPermissions": ["network": ["enabled": false]],
   ]) { _ in prompted = true; return ["accept"] }
   check(prompted && benignExtra["decision"] as? String == "accept", "空的附加权限字段不误拒合法命令")
+
+  // Conversation archiving
+  let history = GroupHistory()
+  history.isViewingOverride = { _ in false }
+  let older = makeRoom()
+  older.customTitle = "旧对话"
+  older.lastActivity = Date().addingTimeInterval(-60)
+  _ = older.discussion.begin([.gpt], "旧内容")
+  let newer = makeRoom()
+  newer.customTitle = "新对话"
+  newer.lastActivity = Date()
+  _ = newer.discussion.begin([.gpt], "归档搜索关键词")
+  history.select(older)
+  history.select(newer)
+  history.save(older)
+  history.save(newer)
+  history.io.sync {}
+  history.markUnread(newer)
+  check(history.unread.contains(newer.id), "归档前可记未读")
+  history.setArchived(newer.id, true)
+  history.io.sync {}
+  check(history.entries[newer.id]?.archived == true && !history.unread.contains(newer.id),
+    "归档后标记已归档并清除未读")
+  check(history.active?.id == older.id, "归档当前对话后自动切到最近未归档对话")
+  check((try? history.storage.read(newer.id).archived) == true, "归档状态写入磁盘")
+  history.markUnread(newer)
+  check(!history.unread.contains(newer.id), "已归档对话不标未读")
+  history.setArchived(newer.id, false)
+  history.io.sync {}
+  check(history.entries[newer.id]?.archived == false && (try? history.storage.read(newer.id).archived) == nil,
+    "取消归档后恢复正常并落盘")
+  history.setArchived(older.id, true)
+  history.setArchived(newer.id, true)
+  check(history.active == nil, "全部归档后清空当前选中")
+  history.forget(older.id)
+  history.forget(newer.id)
 }

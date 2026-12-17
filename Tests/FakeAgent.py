@@ -81,6 +81,13 @@ for line in sys.stdin:
         pathlib.Path("fork-parent").write_text(params["sessionId"], encoding="utf-8")
         result = {"sessionId": sid}
     elif method == "session/resume":
+        auth_file = pathlib.Path("gemini-auth-fails")
+        if auth_file.exists():
+            remaining = int(auth_file.read_text(encoding="utf-8").strip() or "0")
+            if remaining > 0:
+                auth_file.write_text(str(remaining - 1), encoding="utf-8")
+                emit(id=request["id"], error={"code": -32000, "message": "Authentication required"})
+                continue
         sid = params["sessionId"]
         if pathlib.Path("writer-busy").exists() or pathlib.Path("resume-fail").exists():
             emit(id=request["id"], error={"message": "session busy"})
@@ -89,6 +96,13 @@ for line in sys.stdin:
     elif method == "thread/start":
         result = {"thread": {"id": sid}}
     elif method == "session/new":
+        auth_file = pathlib.Path("gemini-auth-fails")
+        if auth_file.exists():
+            remaining = int(auth_file.read_text(encoding="utf-8").strip() or "0")
+            if remaining > 0:
+                auth_file.write_text(str(remaining - 1), encoding="utf-8")
+                emit(id=request["id"], error={"code": -32000, "message": "Authentication required"})
+                continue
         result = {"sessionId": sid}
     elif method == "turn/start":
         assert params["threadId"] == sid and params["model"] == gpt_model

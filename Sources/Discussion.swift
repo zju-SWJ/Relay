@@ -63,6 +63,9 @@ struct DiscussionLine: Identifiable, Codable {
   var includingQuote: String { quotes.including(text) }
   // Only questions actually sent with a round label have this field.
   var turnNumber: Int?
+  // First participant to produce visible text (or finish) for a parallel question,
+  // locking the vertical display order so later replies grow below what the user is reading.
+  var firstReply: Participant?
   var report: RunReport?
   // The question that carried this line to the other model and got a matching reply.
   var sentWith: UUID?
@@ -399,6 +402,12 @@ struct Discussion: Codable {
     }
     answer.report = report
     if !files.isEmpty { answer.files = files }
+    if question.parallel, question.followUpTo == nil,
+      let qIndex = lines.lastIndex(where: { $0.id == question.line.id }),
+      lines[qIndex].firstReply == nil
+    {
+      lines[qIndex].firstReply = question.target
+    }
     lines.append(answer)
     delivered[question.target, default: []].formUnion(question.shared)
     delivered[question.target, default: []].insert(answer.id)
@@ -538,6 +547,7 @@ struct MentionQuery: Equatable {
   let id: UUID
   var lastActivity = Date()
   var customTitle: String?
+  var archived = false
 
   var followUps = [FollowUp]()
   var followUpTimer: Timer?
@@ -679,6 +689,7 @@ struct MentionQuery: Equatable {
     attachments = []
     fileProblem = ""
     lastActivity = Date()
+    archived = false
     input = ""
     notice = ""
     interruptedTargets.removeAll()
@@ -727,6 +738,7 @@ struct MentionQuery: Equatable {
     }
     fileProblem = ""
     lastActivity = Date()
+    archived = false
     for q in batch {
       interruptedTargets.removeAll { $0 == q.target }
       interruptedQuestions.removeValue(forKey: q.target)
@@ -745,6 +757,15 @@ struct MentionQuery: Equatable {
         slot.phase != phase else { return }
       slot.phase = phase
     }
+  }
+
+  func recordFirstReply(_ model: Participant, for questionID: UUID) {
+    guard let index = discussion.lines.lastIndex(where: { $0.id == questionID }),
+      discussion.lines[index].doubleQuestion,
+      discussion.lines[index].firstReply == nil
+    else { return }
+    discussion.lines[index].firstReply = model
+    groups.save(self)
   }
 
   func received(_ q: Question, session: String? = nil, setting: String? = nil) {

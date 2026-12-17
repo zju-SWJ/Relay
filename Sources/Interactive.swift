@@ -116,10 +116,10 @@ final class CLIJob {
   private(set) var files = [URL]()
   private let roomID: UUID
   init(roomID: UUID = UUID()) { self.roomID = roomID }
-  private let rpc = RPCConnection()
+  private var rpc = RPCConnection()
   private var process: Process { rpc.process }
   private var acp: Bool { rpc.acp }
-  private let lock = NSLock()
+  private let lock = NSCondition()
   private var cancelled = false
   private var waiting: ChoiceWait?
   private var onReceipt: ((String) -> Void)?
@@ -164,10 +164,34 @@ final class CLIJob {
   func cancel() {
     lock.lock()
     cancelled = true
+    let current = rpc.process
     let request = waiting
+    lock.broadcast()
     lock.unlock()
-    terminateProcess(process)
+    terminateProcess(current)
     request?.cancel()
+  }
+  private func sleepBeforeRetry(_ seconds: TimeInterval) throws {
+    let deadline = Date().addingTimeInterval(seconds)
+    lock.lock()
+    defer { lock.unlock() }
+    while !cancelled && Date() < deadline {
+      lock.wait(until: deadline)
+    }
+    if cancelled { throw Skip() }
+  }
+  static func isTransientAuthError(_ error: Error) -> Bool {
+    let text: String
+    if let failure = error as? ResumeFailure { text = failure.message }
+    else if let fail = error as? Fail { text = fail.description }
+    else { text = error.localizedDescription }
+    let lower = text.lowercased()
+    return lower.contains("authentication required")
+      || lower.contains("unauthenticated")
+      || lower.contains("auth required")
+      || lower.contains("not authenticated")
+      || text.contains("需要认证")
+      || text.contains("身份验证")
   }
   private func ask(_ raw: JSON) throws -> [String] {
     try ask(ChoicePrompt(raw))
@@ -392,7 +416,7 @@ final class CLIJob {
         previous == nil || (fork ? previous != id : previous == id)
       else { throw Fail("未能确认会话。") }
       session = id
-    } catch where previous != nil {
+    } catch where previous != nil || (acp && Self.isTransientAuthError(error)) {
       let reason = (error as? Fail)?.description ?? error.localizedDescription
       if !acp, !unarchived, let previous, reason.contains("is archived") {
         do {
@@ -404,7 +428,7 @@ final class CLIJob {
         try openSession(params, previous: previous, fork: fork, canFork: canFork, unarchived: true)
         return
       }
-      if !fork, canFork, reason.contains("already has an active writer") {
+      if !fork, previous != nil, canFork, reason.contains("already has an active writer") {
         var forkParams = params
         if !acp { forkParams["deferGoalContinuation"] = true }
         autoForked = true
@@ -414,8 +438,8 @@ final class CLIJob {
       }
       let message = reason.contains("already has an active writer")
         ? "Codex 正在占用这条对话。释放后可重试，或在新分支继续。"
-        : (fork ? "无法创建分支。" : "无法恢复原对话。") + reason
-      throw ResumeFailure(message: message, canFork: canFork)
+        : (previous == nil ? "无法新建对话。" : (fork ? "无法创建分支。" : "无法恢复原对话。")) + reason
+      throw ResumeFailure(message: message, canFork: previous != nil && canFork)
     }
   }
 
@@ -519,6 +543,28 @@ final class CLIJob {
       parts = [["type": "text", "text": replies.joined(separator: "\n")]]
     }
   }
+  private func startProcess(
+    _ executable: URL, _ arguments: [String], in directory: URL, env: [String: String], fresh: Bool
+  ) throws {
+    lock.lock()
+    do {
+      guard !cancelled else { throw Skip() }
+      if fresh { rpc = RPCConnection() }
+      rpc.process.environment = env
+      rpc.process.terminationHandler = { [weak self] _ in
+        guard let self else { return }
+        self.lock.lock()
+        let outstanding = self.waiting
+        self.lock.unlock()
+        outstanding?.cancel()
+      }
+      try rpc.start(executable, arguments, in: directory)
+      lock.unlock()
+    } catch {
+      lock.unlock()
+      throw error
+    }
+  }
   func run(
     _ config: IndependentConfig, _ q: Question, previous: String?, fork: Bool,
     choice: @escaping (ChoiceWait) -> Void, started: @escaping (String) -> Void
@@ -535,30 +581,38 @@ final class CLIJob {
     env["PATH"] =
       (env["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin:" + NSHomeDirectory()
       + "/.local/bin"
-    process.environment = env
-    process.terminationHandler = { [weak self] _ in
-      guard let self else { return }
-      self.lock.lock()
-      let outstanding = self.waiting
-      self.lock.unlock()
-      outstanding?.cancel()
-    }
-    lock.lock()
-    do {
-      guard !cancelled else { throw Skip() }
-      try rpc.start(executable, arguments, in: config.directory)
-      lock.unlock()
-    } catch {
-      lock.unlock()
-      throw error
-    }
+    try startProcess(executable, arguments, in: config.directory, env: env, fresh: false)
     defer {
       rpc.close()
       self.choice = nil
       self.onReceipt = nil
     }
     if acp {
-      try gemini(config, q, previous, fork: fork)
+      let delays: [TimeInterval] = {
+        #if RELAY_TESTS
+          [0.02, 0.04]
+        #else
+          [0.8, 1.6]
+        #endif
+      }()
+      var attempt = 0
+      while true {
+        do {
+          try gemini(config, q, previous, fork: fork)
+          break
+        } catch {
+          // Only auto-retry before session/prompt is sent, using a fresh agy acp process.
+          guard turn.isEmpty, attempt < delays.count, Self.isTransientAuthError(error) else {
+            throw error
+          }
+          let delay = delays[attempt]
+          attempt += 1
+          rpc.close()
+          try sleepBeforeRetry(delay)
+          session = ""
+          try startProcess(executable, arguments, in: config.directory, env: env, fresh: true)
+        }
+      }
       if let sample = activity.context {
         activity.context?.compactionLimit = GeminiContext.limit(session: session, sample: sample, latest: true)
       }

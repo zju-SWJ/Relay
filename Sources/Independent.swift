@@ -472,8 +472,12 @@ extension Room {
       discussion.lines.filter { $0.id == anchor || $0.followUpTo == anchor }
     }
     job.onPreview = { [weak self] text in
-      guard let active = self?.pending[target], active.token == slot.token, active.paused == nil else { return }
-      active.preview = prior.map { FollowUp.delta(text, after: $0, streaming: true) } ?? text
+      guard let self, let active = self.pending[target], active.token == slot.token, active.paused == nil else { return }
+      let preview = prior.map { FollowUp.delta(text, after: $0, streaming: true) } ?? text
+      active.preview = preview
+      if q.followUpTo == nil && !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        self.recordFirstReply(target, for: q.line.id)
+      }
     }
     let roomID = id
     let previous = sessions[target]

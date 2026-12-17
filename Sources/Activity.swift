@@ -1,3 +1,5 @@
+import AppKit
+import QuartzCore
 import SwiftUI
 
 // Only report events belonging to the current turn. Never retain tool arguments or reasoning text.
@@ -313,6 +315,193 @@ private struct RecentActivities: View {
   }
 }
 
+// Drive the pulse in Core Animation so a live reply never ticks SwiftUI's
+// full-transcript ViewGraph at display refresh rate.
+private struct PulsingPhaseIcon: NSViewRepresentable {
+  let symbolName: String
+  let animating: Bool
+
+  final class IconView: NSImageView {
+    private static let pulseKey = "relay.activity.pulse"
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+    private var currentSymbol = ""
+    private var shouldAnimate = false
+
+    override init(frame frameRect: NSRect) {
+      super.init(frame: frameRect)
+      wantsLayer = true
+      imageScaling = .scaleProportionallyDown
+      imageAlignment = .alignCenter
+      contentTintColor = .secondaryLabelColor
+      setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func configure(symbolName: String, animating: Bool) {
+      if currentSymbol != symbolName {
+        currentSymbol = symbolName
+        image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+          .withSymbolConfiguration(Self.symbolConfig)
+      }
+      if shouldAnimate != animating {
+        shouldAnimate = animating
+        syncAnimation()
+      }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      syncAnimation()
+    }
+
+    private func syncAnimation() {
+      wantsLayer = true
+      guard let layer else { return }
+      if shouldAnimate, window != nil {
+        if layer.animation(forKey: Self.pulseKey) == nil {
+          let pulse = CABasicAnimation(keyPath: "opacity")
+          pulse.fromValue = 1.0
+          pulse.toValue = 0.28
+          pulse.duration = 0.75
+          pulse.autoreverses = true
+          pulse.repeatCount = .infinity
+          pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          pulse.isRemovedOnCompletion = false
+          layer.add(pulse, forKey: Self.pulseKey)
+        }
+      } else {
+        layer.removeAnimation(forKey: Self.pulseKey)
+      }
+    }
+  }
+
+  func makeNSView(context: Context) -> IconView {
+    let view = IconView()
+    view.configure(symbolName: symbolName, animating: animating)
+    return view
+  }
+
+  func updateNSView(_ view: IconView, context: Context) {
+    view.configure(symbolName: symbolName, animating: animating)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: IconView, context: Context) -> CGSize? {
+    CGSize(width: 18, height: 18)
+  }
+
+  static func dismantleNSView(_ view: IconView, coordinator: ()) {
+    view.layer?.removeAllAnimations()
+  }
+}
+
+// Update the elapsed-time text directly in AppKit so the 1 Hz counter does not
+// invalidate the surrounding transcript's SwiftUI AttributeGraph every second.
+private struct ElapsedTimeLabel: NSViewRepresentable {
+  let token: UUID
+  let elapsed: () -> TimeInterval
+
+  private final class StaticField: NSTextField {
+    override func invalidateIntrinsicContentSize() {}
+  }
+
+  final class ClockView: NSView {
+    private let label = StaticField(labelWithString: "")
+    private var timer: Timer?
+    private var token: UUID?
+    private var elapsed: (() -> TimeInterval)?
+    private var cachedSize: CGSize = .zero
+
+    override init(frame frameRect: NSRect) {
+      super.init(frame: frameRect)
+      label.font = .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+      label.textColor = .secondaryLabelColor
+      label.isBordered = false
+      label.drawsBackground = false
+      label.isEditable = false
+      label.isSelectable = false
+      label.lineBreakMode = .byClipping
+      label.usesSingleLineMode = true
+      addSubview(label)
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { stop() }
+
+    override var intrinsicContentSize: NSSize { cachedSize }
+
+    override func layout() {
+      super.layout()
+      label.frame = bounds
+    }
+
+    func configure(token: UUID, elapsed: @escaping () -> TimeInterval) {
+      self.elapsed = elapsed
+      if self.token != token || label.stringValue.isEmpty {
+        self.token = token
+        refresh()
+      }
+      if window != nil && timer == nil { start() }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window != nil {
+        refresh()
+        start()
+      } else {
+        stop()
+      }
+    }
+
+    func stop() {
+      timer?.invalidate()
+      timer = nil
+    }
+
+    private func start() {
+      guard timer == nil else { return }
+      let next = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        self?.refresh()
+      }
+      next.tolerance = 0.2
+      RunLoop.main.add(next, forMode: .common)
+      timer = next
+    }
+
+    private func refresh() {
+      guard let elapsed else { return }
+      let text = RunReport.time(elapsed())
+      guard label.stringValue != text else { return }
+      label.stringValue = text
+      let measured = label.cell?.cellSize(
+        forBounds: NSRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+      ) ?? label.fittingSize
+      let size = CGSize(width: ceil(measured.width), height: ceil(measured.height))
+      if size != cachedSize {
+        cachedSize = size
+        invalidateIntrinsicContentSize()
+      }
+    }
+  }
+
+  func makeNSView(context: Context) -> ClockView {
+    let view = ClockView()
+    view.configure(token: token, elapsed: elapsed)
+    return view
+  }
+
+  func updateNSView(_ view: ClockView, context: Context) {
+    view.configure(token: token, elapsed: elapsed)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: ClockView, context: Context) -> CGSize? {
+    view.intrinsicContentSize
+  }
+
+  static func dismantleNSView(_ view: ClockView, coordinator: ()) {
+    view.stop()
+  }
+}
+
 struct LiveActivity: View {
   let room: Room
   let model: Participant
@@ -352,13 +541,10 @@ struct LiveActivity: View {
           .foregroundStyle(.secondary)
       } else {
         HStack(spacing: 8) {
-          Image(systemName: slot.phase.icon)
-            .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-            .frame(width: 18).accessibilityHidden(true)
+          PulsingPhaseIcon(symbolName: slot.phase.icon, animating: !reduceMotion)
+            .frame(width: 18, height: 18).accessibilityHidden(true)
           Text(slot.phase.rawValue)
-          TimelineView(.periodic(from: .now, by: 1)) { _ in
-            Text(RunReport.time(slot.elapsed)).monospacedDigit()
-          }
+          ElapsedTimeLabel(token: slot.token) { slot.elapsed }
           Button {
             guard active, room.pending[model]?.choice == nil else { return }
             room.stopJob(model)
