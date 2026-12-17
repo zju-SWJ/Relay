@@ -215,7 +215,7 @@ private struct ChatRow<Actions: View>: View {
           if let room, !room.pending.isEmpty {
             RoomActivity(room: room)
           } else if unread {
-            Circle().fill(Color.red).frame(width: 7, height: 7)
+            Circle().fill(Color.accentColor).frame(width: 7, height: 7)
               .accessibilityLabel("有新回复").help("有新回复")
           } else if hasUpdate {
             Image(systemName: "text.badge.plus").foregroundStyle(Color.accentColor).help("有新补充")

@@ -1083,19 +1083,19 @@ do {
 
   // First model finishing must NOT set unread; second finishing sets unread.
   bg.finish(dual[0], reply: "GPT 先回完")
-  check(!groups.unread.contains(bg.id), "双问只完成一半时不亮未读红点")
+  check(!groups.unread.contains(bg.id), "双问只完成一半时不亮未读蓝点")
   bg.finish(dual[1], reply: "Gemini 也回完")
-  check(groups.unread.contains(bg.id), "双问全部完成后在后台亮起未读红点")
+  check(groups.unread.contains(bg.id), "双问全部完成后在后台亮起未读蓝点")
 
-  // Selecting the unread room clears its red dot.
+  // Selecting the unread room clears its blue unread dot.
   groups.select(bg)
-  check(!groups.unread.contains(bg.id), "切回查看后清除未读红点")
+  check(!groups.unread.contains(bg.id), "切回查看后清除未读蓝点")
 
   // Foreground room currently being viewed never gets marked unread.
   let fgQ = fg.discussion.begin([.gpt], "前台测试", explicit: true)[0]
   fg.pending[.gpt] = Pending(question: fgQ, setting: fakeOption.detail)
   fg.finish(fgQ, reply: "前台回复")
-  check(!groups.unread.contains(fg.id), "正在查看当前对话时不亮未读红点")
+  check(!groups.unread.contains(fg.id), "正在查看当前对话时不亮未读蓝点")
 
   // Paused background turn marks unread, and deleting clears unread.
   groups.select(fg)
