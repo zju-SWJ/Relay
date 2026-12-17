@@ -61,9 +61,9 @@ struct CodexApprovals {
       }
       guard !details.isEmpty else { return denial }
       if let cwd = p["cwd"] as? String ?? parent?["cwd"] as? String { details.append("目录  " + cwd) }
-      if let extra = p["additionalPermissions"] as? JSON, !extra.isEmpty {
-        guard let info = Self.describe(extra) else { return denial }
-        details.append(info)
+      if let rawExtra = p["additionalPermissions"], !(rawExtra is NSNull) {
+        guard let extra = rawExtra as? JSON, let info = Self.describe(extra) else { return denial }
+        if !info.isEmpty { details.append(info) }
       }
     case .patch:
       guard let files = changes[id], !files.isEmpty else { return denial }
@@ -82,7 +82,7 @@ struct CodexApprovals {
       }
     case .permissions:
       guard let requested = p["permissions"] as? JSON,
-        let info = Self.describe(requested) else { return denial }
+        let info = Self.describe(requested), !info.isEmpty else { return denial }
       requestedRights = requested
       title = "允许 GPT 使用以下权限吗？"
       details.append(info)
@@ -119,7 +119,10 @@ struct CodexApprovals {
     }
     if let network = permissions["network"] as? JSON {
       guard Set(network.keys).isSubset(of: ["enabled"]) else { return nil }
-      if network["enabled"] as? Bool == true { lines.append("访问网络") }
+      if let raw = network["enabled"], !(raw is NSNull) {
+        guard let enabled = raw as? Bool else { return nil }
+        if enabled { lines.append("访问网络") }
+      }
     }
     if let fs = permissions["fileSystem"] as? JSON {
       if let limit = fs["globScanMaxDepth"] as? Int { lines.append("扫描深度  " + String(limit)) }
@@ -146,6 +149,6 @@ struct CodexApprovals {
         }
       }
     }
-    return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    return lines.joined(separator: "\n")
   }
 }

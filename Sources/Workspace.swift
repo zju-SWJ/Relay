@@ -51,13 +51,22 @@ extension GroupHistory {
         else { NotificationCenter.default.post(name: .relayCommand, object: action) }
       }
       panel.composingRoom = { [weak self] in self?.active }
+      panel.becameKey = { [weak self] in
+        if let active = self?.active { self?.clearUnread(active.id) }
+      }
       panel.onClose = { [weak self] in
         guard let self else { return true }
         if let active { save(active) }
-        window?.orderOut(nil)
+        if window?.styleMask.contains(.fullScreen) == true {
+          window?.hideAfterExitingFullScreen = true
+          window?.toggleFullScreen(nil)
+        } else {
+          window?.orderOut(nil)
+        }
         return false
       }
     }
+    window?.hideAfterExitingFullScreen = false
     app.activate(ignoringOtherApps: true)
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
     window?.makeKeyAndOrderFront(nil)
@@ -74,14 +83,7 @@ extension GroupHistory {
     alert.addButton(withTitle: "保存")
     alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     guard alert.runModal() == .alertFirstButtonReturn else { return }
-    if let room = rooms[entry.id] {
-      rename(room, to: field.stringValue)
-      return
-    }
-    do {
-      let room = try io.sync { try storage.read(entry.id) }.restored()
-      rename(room, to: field.stringValue)
-    } catch { ask("无法重命名", error.localizedDescription) }
+    rename(entry.id, to: field.stringValue)
   }
 }
 
@@ -107,6 +109,7 @@ private struct RoomActivity: View {
 private struct ChatRow<Actions: View>: View {
   let title: String
   var folder: String? = nil
+  var unread = false
   var hasUpdate = false
   let selected: Bool
   let room: Room?
@@ -127,9 +130,16 @@ private struct ChatRow<Actions: View>: View {
               }.font(.system(size: 12)).foregroundStyle(.secondary)
             }
           }.frame(maxWidth: .infinity, alignment: .leading)
-          if hasUpdate {
+          if let room, !room.pending.isEmpty {
+            RoomActivity(room: room)
+          } else if unread {
+            Circle().fill(Color.red).frame(width: 7, height: 7)
+              .accessibilityLabel("有新回复").help("有新回复")
+          } else if hasUpdate {
             Image(systemName: "text.badge.plus").foregroundStyle(Color.accentColor).help("有新补充")
-          } else if let room { RoomActivity(room: room) }
+          } else if let room {
+            RoomActivity(room: room)
+          }
         }.padding(.leading, 11).frame(height: folder == nil ? 36 : 53).contentShape(Rectangle())
       }.buttonStyle(.plain).help(title).accessibilityAddTraits(selected ? .isSelected : [])
       if hovering {
@@ -298,7 +308,8 @@ struct Workspace: View {
             section("最近对话") {
               ForEach(matches) { entry in
                 ChatRow(
-                  title: entry.title, folder: entry.folderLabel, hasUpdate: entry.hasUpdate,
+                  title: entry.title, folder: entry.folderLabel,
+                  unread: history.unread.contains(entry.id), hasUpdate: entry.hasUpdate,
                   selected: history.active?.id == entry.id, room: history.rooms[entry.id]
                 ) {
                   open { history.open(entry.id) }
@@ -405,27 +416,33 @@ struct Workspace: View {
         .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
     }.buttonStyle(.plain).help("搜索当前对话").accessibilityLabel("搜索当前对话")
   }
+  private func revealFolder(_ folder: URL) {
+    if !NSWorkspace.shared.open(folder) {
+      ask("无法打开文件夹", folder.path)
+    }
+  }
   @ViewBuilder private func folderControl(_ entry: GroupHistory.Entry) -> some View {
     let label = HStack(spacing: 4) {
       Image(systemName: "folder").font(.system(size: 11))
-      Text(verbatim: entry.folderLabel).lineLimit(1)
+      Text(verbatim: entry.folderLabel).lineLimit(1).truncationMode(.middle)
     }.font(.system(size: 12)).foregroundStyle(.secondary)
       .padding(.horizontal, 6).padding(.vertical, 3)
       .contentShape(RoundedRectangle(cornerRadius: 6))
     if entry.folders.count == 1, let folder = entry.folders.first {
       Button {
-        NSWorkspace.shared.open(folder)
+        revealFolder(folder)
       } label: {
         label
       }
       .buttonStyle(.plain)
+      .fixedSize(horizontal: false, vertical: true)
       .help(folder.path + "\n点击在访达中打开")
       .accessibilityLabel("在访达中打开 " + folder.lastPathComponent)
     } else if !entry.folders.isEmpty {
       Menu {
         ForEach(entry.folders, id: \.path) { folder in
           Button {
-            NSWorkspace.shared.open(folder)
+            revealFolder(folder)
           } label: {
             Label(folder.lastPathComponent, systemImage: "folder")
           }
@@ -433,7 +450,8 @@ struct Workspace: View {
       } label: {
         label
       }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .menuStyle(.borderlessButton).menuIndicator(.hidden)
+      .fixedSize(horizontal: false, vertical: true)
       .help(entry.folders.map(\.path).joined(separator: "\n") + "\n点击选择在访达中打开")
       .accessibilityLabel("工作文件夹")
     }
@@ -457,7 +475,7 @@ struct Workspace: View {
           Text(verbatim: entry.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
             .frame(maxHeight: .infinity)
             .overlay { TitleDragArea() }
-          folderControl(entry).fixedSize()
+          folderControl(entry)
           TitleDragArea().frame(minWidth: 2, maxWidth: .infinity, maxHeight: .infinity)
         }.frame(maxHeight: .infinity)
         findButton

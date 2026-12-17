@@ -17,14 +17,17 @@ struct Chord: Codable, Equatable {
       mods & UInt32(bit) == 0 ? "" : symbol
     }.joined() + label
   }
-  static func capture(_ event: NSEvent) -> Chord? {
-    let flags = event.modifierFlags
+  static func modifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
     var mods = 0
     if flags.contains(.command) { mods |= cmdKey }
     if flags.contains(.control) { mods |= controlKey }
     if flags.contains(.option) { mods |= optionKey }
+    if mods != 0 && flags.contains(.shift) { mods |= shiftKey }
+    return UInt32(mods)
+  }
+  static func capture(_ event: NSEvent) -> Chord? {
+    let mods = Int(modifiers(from: event.modifierFlags))
     guard mods != 0 else { return nil }
-    if flags.contains(.shift) { mods |= shiftKey }
     let code = Int(event.keyCode)
     let special = [
       kVK_Space: "空格", kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑",
@@ -155,6 +158,16 @@ struct ShortcutMap: Equatable {
     RelayAction.allCases.first { self[$0] == chord }
   }
 
+  func workspaceAction(for event: NSEvent) -> RelayAction? {
+    let mods = Chord.modifiers(from: event.modifierFlags)
+    guard mods != 0 else { return nil }
+    let code = UInt32(event.keyCode)
+    return RelayAction.allCases.first {
+      let binding = self[$0]
+      return binding.key == code && binding.mods == mods
+    }
+  }
+
   func conflict(_ chord: Chord, for action: RelayAction) -> String? {
     if chord.reserved { return "\(chord.title) 是编辑或窗口快捷键，请换一个。" }
     if let other = workspaceAction(for: chord), other != action {
@@ -203,7 +216,7 @@ final class KeySettings: ObservableObject {
     guard recording == nil else { return }
     for action in RelayAction.allCases where draft[action] != keyBindings[action] {
       let chord = draft[action]
-      if let problem = draft.conflict(chord, for: action) ?? chord.conflict() {
+      if let problem = draft.conflict(chord, for: action) {
         warning = "「\(action.title)」\(problem)"
         return
       }

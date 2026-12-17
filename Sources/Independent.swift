@@ -57,10 +57,10 @@ func geminiOptions() throws -> [ModelOption] {
   p.standardInput = FileHandle.nullDevice
   p.standardError = FileHandle.nullDevice
   try p.run()
-  let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+  let timeout = DispatchWorkItem { terminateProcess(p) }
   DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: timeout)
   defer { timeout.cancel() }
-  let data = pipe.fileHandleForReading.readDataToEndOfFile()
+  let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
   p.waitUntilExit()
   guard p.terminationStatus == 0 else { throw Fail("读取 Gemini 模型失败，请检查登录或网络。") }
   return ModelOption.gemini(String(decoding: data, as: UTF8.self))
@@ -447,7 +447,7 @@ struct IndependentSetup: View {
 func chooseIndependent() -> IndependentConfig? {
   var result: IndependentConfig?
   let recent = RecentFolders.suggestions(from: Array(groups.entries.values))
-  let initial = RecentFolders.load().first.map { [$0] } ?? recent.first.map { [$0] } ?? []
+  let initial = recent.first.map { [$0] } ?? []
   let view = IndependentSetup(
     finish: {
       result = $0
@@ -475,6 +475,7 @@ extension Room {
       guard let active = self?.pending[target], active.token == slot.token, active.paused == nil else { return }
       active.preview = prior.map { FollowUp.delta(text, after: $0, streaming: true) } ?? text
     }
+    let roomID = id
     let previous = sessions[target]
     jobs[target] = job
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -491,6 +492,7 @@ extension Room {
               if self.window?.isKeyWindow != true {
                 NSApp.requestUserAttention(.informationalRequest)
               }
+              groups.markUnread(self)
             }
           }
         ) { [weak self] session in
@@ -506,7 +508,13 @@ extension Room {
         }
       }
       DispatchQueue.main.async { [weak self] in
-        guard let self, self.pending[target]?.token == slot.token else { return }
+        guard let self, self.pending[target]?.token == slot.token else {
+          let folder = Room.imageDirectory(roomID).standardizedFileURL.path
+          for url in job.files where url.deletingLastPathComponent().standardizedFileURL.path == folder {
+            try? FileManager.default.removeItem(at: url)
+          }
+          return
+        }
         self.jobs[target] = nil
         switch result {
         case .success(let text):

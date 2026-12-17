@@ -47,13 +47,25 @@ struct ChoiceCard: View {
         .background(
           Color.accentColor.opacity(chosen || hovered == i ? 0.09 : 0),
           in: RoundedRectangle(cornerRadius: 9))
-    }.buttonStyle(.plain).onHover { inside in hovered = inside ? i : nil }
+    }.buttonStyle(.plain).onHover { inside in
+      if inside { hovered = i } else if hovered == i { hovered = nil }
+    }
+  }
+  private var stopMenu: some View {
+    Menu {
+      Button("停止 " + model.rawValue + " 的本轮任务") {
+        if room.pending[model]?.choice === request { room.stopJob(model) }
+      }
+    } label: {
+      Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
   }
   private func permissionCard(_ permission: ToolPermission) -> some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 8) {
         Face(model: model, size: 19)
         Text(prompt.question).font(.system(size: 15, weight: .medium))
+        stopMenu
         if room.pending.values.filter({ $0.choice != nil }).count > 1 {
           Spacer()
           Text("还有 1 项待确认").font(.callout).foregroundStyle(.secondary)
@@ -96,13 +108,7 @@ struct ChoiceCard: View {
         if room.pending.values.filter({ $0.choice != nil }).count > 1 {
           Text("还有 1 个问题").font(.callout).foregroundStyle(.secondary)
         }
-        Menu {
-          Button("停止 " + model.rawValue + " 的本轮任务") {
-            if room.pending[model]?.choice === request { room.stopJob(model) }
-          }
-        } label: {
-          Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        stopMenu
         Spacer()
         Button("跳过") { room.skipQuestion(model, request) }.buttonStyle(.link).font(.callout).help(
           "不选任何答案，让模型继续")

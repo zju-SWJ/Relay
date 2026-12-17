@@ -1094,4 +1094,55 @@ do {
   scrollState.rowFrames[rowID] = CGRect(x: 0, y: 200, width: 600, height: 300)
   check(scrollState.readingPosition(at: 250) == ReadingPosition(row: rowID, offset: 50),
     "滚动停止时从静态帧计算阅读位置")
+
+  // Bold containing inline code must not corrupt separator into bold
+  let boldCode = ReplyMarkdown("**修改`Conversation.swift`**、**修改`ResponseBody.swift`**").parts
+  if case let .markdown(markup, parser) = boldCode.first {
+    let rendered = MainActor.assumeIsolated { parser.attributedString(for: markup) }
+    check(String(rendered.characters) == "修改Conversation.swift、修改ResponseBody.swift",
+      "加粗内含行内代码不破坏粗体边界")
+  } else {
+    check(false, "加粗内含行内代码应解析为 markdown")
+  }
+
+  // Indented code `a || b` must not receive zero-width space
+  let indentedOr = ReplyMarkdown("    a || b").parts
+  if case let .markdown(markup, parser) = indentedOr.first {
+    let rendered = MainActor.assumeIsolated { parser.attributedString(for: markup) }
+    check(!String(rendered.characters).contains("\u{200B}"), "缩进代码中的 || 不注入零宽空格")
+  } else {
+    check(false, "缩进代码应解析为 markdown")
+  }
+
+  // Triple-backtick inline code on a single line must not open an unclosed fence
+  let inlineTriple = StreamingMarkdown.split("```foo``` is inline\n\n下一段")
+  check(!inlineTriple.openFence && inlineTriple.stable.count == 1, "单行三反引号行内代码不误判为未闭合代码块")
+  let mathWithTrailing = StreamingMarkdown.split("$$\na + b = c\n$$ where x > 0")
+  check(!mathWithTrailing.openFence, "闭合公式后带文字也能正常闭合块级公式")
+
+  // SVG must not be treated as a raster chat image
+  check(!isChatImage(URL(fileURLWithPath: "/tmp/diagram.svg")), "SVG 不按位图内联，改为文件引用")
+
+  // Mention completion & recipient replacement
+  let mentionRoom = makeRoom()
+  mentionRoom.input = "@GPT @ge"
+  mentionRoom.complete(.gemini)
+  check(mentionRoom.input == "@Gemini @GPT ", "补全第二个点名保留尾部空格")
+  mentionRoom.input = "@GPT @g"
+  mentionRoom.setRecipient(.gemini)
+  check(mentionRoom.input == "@Gemini ", "存在候选项时点击单人切换按钮替换而非追加")
+
+  // CodexApprovals: invalid network.enabled rejected; empty additionalPermissions allowed
+  let approvals = CodexApprovals()
+  let badNet = approvals.respond(.permissions, [
+    "itemId": "p1",
+    "permissions": ["network": ["enabled": "always"], "fileSystem": ["read": ["/tmp"]]],
+  ]) { _ in ["accept"] }
+  check((badNet["permissions"] as? JSON)?.isEmpty == true, "拒绝非布尔值的 network.enabled 权限")
+  var prompted = false
+  let benignExtra = approvals.respond(.command, [
+    "itemId": "c1", "command": "echo ok",
+    "additionalPermissions": ["network": ["enabled": false]],
+  ]) { _ in prompted = true; return ["accept"] }
+  check(prompted && benignExtra["decision"] as? String == "accept", "空的附加权限字段不误拒合法命令")
 }

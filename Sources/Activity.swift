@@ -155,7 +155,9 @@ private struct ContextUsage: View {
           .font(.callout).foregroundStyle(.secondary)
         Text("\(sample.used.formatted()) / \(sample.capacity.formatted()) tokens")
       }
-    }.task {
+    }.task(id: "\(sample.used)-\(sample.capacity)-\(geminiSession ?? "")") {
+      historicalLimit = nil
+      checked = false
       guard sample.compactionLimit == nil, let geminiSession else { return }
       let value = await Task.detached(priority: .userInitiated) { [sample] in
         GeminiContext.limit(session: geminiSession, sample: sample, latest: false)
@@ -182,6 +184,16 @@ struct ReplyDetails: View {
     return room.discussion.lines.contains { $0.id == id && $0.turnNumber != nil }
   }
   @State private var visible = false
+  private var parsedMinutes: Int? {
+    let trimmed = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let n = Int(trimmed), (1...10080).contains(n) else { return nil }
+    return n
+  }
+  private func schedule() {
+    guard let n = parsedMinutes else { return }
+    room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
+    visible = false
+  }
   private func value(_ label: String, _ amount: Int?) -> some View {
     Group {
       if let amount {
@@ -217,7 +229,6 @@ struct ReplyDetails: View {
             if let c = context {
               ContextUsage(sample: c,
                 geminiSession: line.speaker == Participant.gemini.rawValue ? room.sessions[.gemini] : nil)
-                .id(c.used)
               if c.input != nil {
                 Divider()
                 Text("最近一次调用的 token 用量").font(.callout).foregroundStyle(.secondary)
@@ -240,14 +251,10 @@ struct ReplyDetails: View {
                 Text("让 " + line.speaker + " 回原会话检查一次，结果补在这里。会使用模型额度。")
                   .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                  TextField("分钟", text: $minutes).frame(width: 62)
+                  TextField("分钟", text: $minutes).frame(width: 62).onSubmit(schedule)
                   Text("分钟后")
                   Spacer()
-                  Button("安排跟进") {
-                    guard let n = Int(minutes), (1...10080).contains(n) else { return }
-                    room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
-                    visible = false
-                  }.disabled(!(1...10080).contains(Int(minutes) ?? 0))
+                  Button("安排跟进", action: schedule).disabled(parsedMinutes == nil)
                 }
               }
             }

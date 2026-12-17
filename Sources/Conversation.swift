@@ -296,19 +296,12 @@ extension EnvironmentValues {
 }
 
 private struct MessageHover: ViewModifier {
-  @Environment(\.transcriptScrollState) private var scrollState
   @State private var state = MessageHoverState()
 
   func body(content: Content) -> some View {
     content.environment(\.messageHover, state)
       .contentShape(Rectangle())
-      .onHover { inside in
-        if scrollState?.scrolling == true {
-          if state.hovered { state.hovered = false }
-          return
-        }
-        state.hovered = inside
-      }
+      .onHover { state.hovered = $0 }
   }
 }
 
@@ -472,6 +465,7 @@ private struct QuestionRow: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
         .frame(maxHeight: folded ? QuestionCollapse.previewHeight : nil, alignment: .top)
         .clipped()
+        .contentShape(Rectangle())
         .modifier(FoldFadeMask(active: folded))
       if foldable {
         Button {
@@ -771,10 +765,8 @@ private struct TranscriptViewport: NSViewRepresentable {
           preview = replica
           host.removeFromSuperview()
         } else {
-          if host.superview == nil {
-            host.frame = bounds
-            addSubview(host)
-          }
+          if host.superview == nil { addSubview(host) }
+          host.frame = bounds
           preview?.removeFromSuperview()
           preview = nil
         }
@@ -791,7 +783,7 @@ private struct TranscriptViewport: NSViewRepresentable {
     required init?(coder: NSCoder) { nil }
     override func layout() {
       super.layout()
-      if !resizing || host.frame.isEmpty { host.frame = bounds }
+      if preview == nil { host.frame = bounds }
     }
   }
 
@@ -840,6 +832,7 @@ private struct BottomAnchor: NSViewRepresentable {
       clip.postsFrameChangedNotifications = true
       center.addObserver(self, selector: #selector(clipResized(_:)),
         name: NSView.frameDidChangeNotification, object: clip)
+      followBottom()
     }
     override func setFrameSize(_ newSize: NSSize) {
       let changed = frame.size != newSize
@@ -1048,9 +1041,7 @@ private struct TranscriptRows: View {
     if let line {
       HStack {
         MessageActions(line: latest ?? line, separate: separate)
-        if let report = latest?.report ?? line.report {
-          ReplyDetails(context: report.context, room: room, line: line)
-        }
+        ReplyDetails(context: (latest?.report ?? line.report)?.context, room: room, line: line)
         Spacer(minLength: 8)
         if let receipt {
           ReceiptButton(receipt: receipt, supplement: latest != nil, room: room)
@@ -1117,6 +1108,7 @@ private struct TranscriptRows: View {
     position.scrollTo(id: rows[start].id, anchor: .top)
   }
   private func jumpToReply(_ start: CGFloat) {
+    restoring = nil
     scrollState.setFollowing(false)
     position.scrollTo(y: max(0, start - 12))
   }
@@ -1135,9 +1127,13 @@ private struct TranscriptRows: View {
 
   private func showPage(at index: Int) {
     scrollState.setFollowing(false)
+    if let currentStart = historyStart {
+      let currentEnd = searchEnd ?? rows.count
+      if index >= currentStart && index < currentEnd { return }
+    }
     let next = ResponseGroup.pageEnd(rows, from: index)
     searchEnd = next < rows.count ? next : nil
-    historyStart = max(0, index - 1)
+    historyStart = min(max(0, index - 1), ResponseGroup.pageStart(rows, before: next))
   }
 
   @ViewBuilder private func rowView(_ group: ResponseGroup) -> some View {
@@ -1147,6 +1143,19 @@ private struct TranscriptRows: View {
       QuestionRow(room: room, line: line, unconfirmed: unconfirmed)
     } else {
       replies(group).padding(.bottom, messageGap)
+    }
+  }
+
+  private func attemptRestore() {
+    guard let place = restoring, composerHeight > 0, let frame = scrollState.rowFrames[place.row] else {
+      return
+    }
+    let offset = min(place.offset, max(0, frame.height - 24))
+    let targetY = max(0, frame.minY + offset)
+    if abs(scrollState.visibleMinY - targetY) > 4 {
+      position.scrollTo(y: targetY)
+    } else {
+      restoring = nil
     }
   }
 
@@ -1166,15 +1175,7 @@ private struct TranscriptRows: View {
               proxy.frame(in: .named(TranscriptSpace.content)).integral
             } action: { frame in
               scrollState.rowFrames[group.id] = frame
-              if let place = restoring, place.row == group.id, composerHeight > 0 {
-                let offset = min(place.offset, max(0, frame.height - 24))
-                let targetY = max(0, frame.minY + offset)
-                if abs(scrollState.visibleMinY - targetY) > 1 {
-                  position.scrollTo(y: targetY)
-                } else {
-                  restoring = nil
-                }
-              }
+              if restoring?.row == group.id { attemptRestore() }
             }
             .onDisappear { scrollState.rowFrames.removeValue(forKey: group.id) }
             .id(group.id)
@@ -1209,6 +1210,9 @@ private struct TranscriptRows: View {
           showPage(at: index)
         }
       }
+      .onChange(of: composerHeight > 0) { _, ready in
+        if ready { attemptRestore() }
+      }
       .onRelayCommand { action in
         if action == .replyStart, let target = scrollState.replyStart.target { jumpToReply(target) }
         if action == .latest { latest() }
@@ -1242,6 +1246,10 @@ private struct TranscriptRows: View {
       } action: { old, sample in
         let minY = CGFloat(sample.bucket) * 4
         scrollState.updateVisibleTop(minY)
+        if let place = restoring, let frame = scrollState.rowFrames[place.row] {
+          let offset = min(place.offset, max(0, frame.height - 24))
+          if abs(minY - max(0, frame.minY + offset)) <= 4 { restoring = nil }
+        }
         if scrollState.scrolling || sample.atEnd {
           let nextFollowing = searchEnd == nil && sample.atEnd
           scrollState.setFollowing(nextFollowing)
@@ -1319,6 +1327,7 @@ private struct TranscriptRows: View {
     if let id = room.discussion.unreadFollowUps?.first {
       HStack {
         Button("查看原回答的新补充") {
+          restoring = nil
           scrollState.setFollowing(false)
           let target = ResponseGroup.ID.replies(id)
           if let index = rows.firstIndex(where: { $0.id == target }) {
@@ -1435,7 +1444,15 @@ private struct RoomComposer: View {
         }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
       }
     } else if !room.notice.isEmpty {
-      Text(room.notice).font(.callout).foregroundStyle(.secondary)
+      HStack(spacing: 8) {
+        Text(room.notice).font(.callout).foregroundStyle(.secondary)
+        Button {
+          room.notice = ""
+        } label: {
+          Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
+      }
     }
   }
   private func recipientSegment(
@@ -1782,6 +1799,7 @@ private struct RoomComposer: View {
       }
       .onChange(of: editing, initial: true) { _, value in
         room.composing = value
+        if !value { room.suggestion = nil }
         // AppKit selects a restored draft as the field gains focus. Only
         // adjust the initial selection, leaving later clicks and Cmd-A alone.
         if value && opening {

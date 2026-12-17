@@ -59,11 +59,21 @@ func restoreClipboard(_ pb: NSPasteboard, _ saved: [NSPasteboardItem], _ version
 let badge = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 let menu = NSMenu()
 let labelRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+var statusHasError = false
+func updateStatusBadge(unreadCount: Int) {
+  guard !statusHasError else { return }
+  if badge.button?.image != nil {
+    badge.button?.title = unreadCount > 0 ? "•" : ""
+  }
+}
 func status(_ line: String, _ symbol: String = "⇄") {
-  badge.button?.title = badge.button?.image == nil ? symbol : (symbol.contains("!") ? "!" : "")
+  statusHasError = symbol.contains("!")
+  badge.button?.title = badge.button?.image == nil
+    ? symbol
+    : (statusHasError ? "!" : (groups.unread.isEmpty ? "" : "•"))
   badge.button?.toolTip = line
   labelRow.title = line
-  labelRow.isHidden = !symbol.contains("!")
+  labelRow.isHidden = !statusHasError
   log(line)
 }
 
@@ -85,7 +95,12 @@ func ask(_ title: String, _ message: String, confirm: String? = nil) -> Bool {
 
 final class AppControls: NSObject, NSApplicationDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if sender.modalWindow == nil { groups.present() }
+    if let modal = sender.modalWindow {
+      app.activate(ignoringOtherApps: true)
+      modal.makeKeyAndOrderFront(nil)
+    } else {
+      groups.present()
+    }
     return false
   }
 
@@ -106,18 +121,27 @@ final class AppControls: NSObject, NSApplicationDelegate {
 
   @objc func setKeys() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-      guard NSApp.modalWindow == nil, !editingKeys else { return }
+      guard NSApp.modalWindow == nil, groups.window?.attachedSheet == nil, !editingKeys else { return }
       editingKeys = true
       defer { editingKeys = false }
       KeySettings().run()
     }
   }
 
-  @objc func openWorkspace() { groups.present() }
+  @objc func openWorkspace() {
+    if let modal = NSApp.modalWindow {
+      app.activate(ignoringOtherApps: true)
+      modal.makeKeyAndOrderFront(nil)
+    } else {
+      groups.present()
+    }
+  }
 
   @objc func openIndependent() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-      guard NSApp.modalWindow == nil, let config = chooseIndependent() else { return }
+      guard NSApp.modalWindow == nil, groups.window?.attachedSheet == nil,
+        let config = chooseIndependent()
+      else { return }
       groups.select(Room(independent: config))
       groups.present()
     }

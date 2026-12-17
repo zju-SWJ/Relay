@@ -12,6 +12,7 @@ struct GroupRecord: Codable {
   private let additionalDraftQuotes: [ReplyQuote]?
   let files: [URL]?
   let interrupted: [Participant]
+  let interruptedQuestions: [Participant: UUID]?
   let followUps: [FollowUp]?
 
   init(_ room: Room) {
@@ -26,7 +27,18 @@ struct GroupRecord: Codable {
     additionalDraftQuotes = room.draftQuotes.count > 1 ? Array(room.draftQuotes.dropFirst()) : nil
     files = room.attachments.isEmpty ? nil : room.attachments
     followUps = room.followUps.isEmpty ? nil : room.followUps
-    interrupted = Participant.allCases.filter { room.pending[$0] != nil }
+    interrupted = Participant.allCases.filter {
+      room.pending[$0] != nil || room.interruptedTargets.contains($0)
+    }
+    var questions = [Participant: UUID]()
+    for p in Participant.allCases {
+      if let slot = room.pending[p] {
+        if slot.question.followUpTo == nil { questions[p] = slot.question.line.id }
+      } else if let qid = room.interruptedQuestions[p] {
+        questions[p] = qid
+      }
+    }
+    interruptedQuestions = questions.isEmpty ? nil : questions
   }
 
   var title: String {
@@ -48,7 +60,17 @@ struct GroupRecord: Codable {
     room.attachments = files ?? []
     if !interrupted.isEmpty {
       if let last = room.discussion.lastQuestion() {
-        room.interruptedTargets = interrupted.filter { room.discussion.canReissue($0, for: last) }
+        var retryable = [Participant]()
+        var qmap = [Participant: UUID]()
+        for p in interrupted {
+          let matchesQuestion = interruptedQuestions.map { $0[p] == last.id } ?? true
+          if matchesQuestion && room.discussion.canReissue(p, for: last) {
+            retryable.append(p)
+            qmap[p] = last.id
+          }
+        }
+        room.interruptedTargets = retryable
+        room.interruptedQuestions = qmap
       }
       room.notice =
         "上次未收到 " + interrupted.map(\.rawValue).joined(separator: " 和 ") + " 的完整回复，未自动重发。"
@@ -141,7 +163,9 @@ final class GroupHistory: ObservableObject {
   @Published private(set) var active: Room?
   @Published private(set) var rooms = [UUID: Room]()
   @Published private(set) var loading: UUID?
+  @Published private(set) var unread = Set<UUID>()
   var window: RelayWindow?
+  var isViewingOverride: ((Room) -> Bool)?
   private var deleted = Set<UUID>()
   private var writes = [UUID: UUID]()
   private var selectionTicket = UUID()
@@ -195,7 +219,33 @@ final class GroupHistory: ObservableObject {
     if let previous { bookmarks[previous.id] = previous.readingPosition }
     room.readingPosition = bookmarks.removeValue(forKey: room.id)
     active = room
+    clearUnread(room.id)
     if let previous { save(previous) }
+  }
+
+  func isViewing(_ room: Room) -> Bool {
+    if let override = isViewingOverride { return override(room) }
+    return NSApp.isActive
+      && window?.isVisible == true
+      && window?.isMiniaturized == false
+      && window?.isKeyWindow == true
+      && active === room
+  }
+
+  func markUnread(_ room: Room) {
+    guard entries[room.id] != nil, !isViewing(room) else { return }
+    if unread.insert(room.id).inserted { updateBadges() }
+  }
+
+  func clearUnread(_ id: UUID) {
+    if unread.remove(id) != nil { updateBadges() }
+  }
+
+  private func updateBadges() {
+    #if !RELAY_TESTS
+      NSApp.dockTile.badgeLabel = unread.isEmpty ? nil : String(unread.count)
+      updateStatusBadge(unreadCount: unread.count)
+    #endif
   }
 
   func messageSearch(currentOnly: Bool = false) -> MessageSearch {
@@ -279,6 +329,24 @@ final class GroupHistory: ObservableObject {
     room.customTitle = clean.isEmpty ? nil : clean
     save(room)
   }
+  func rename(_ id: UUID, to name: String) {
+    guard entries[id] != nil else { return }
+    if let room = rooms[id] {
+      rename(room, to: name)
+      return
+    }
+    let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+      let updated = try io.sync { () -> Entry in
+        var record = try storage.read(id)
+        record.customTitle = clean.isEmpty ? nil : clean
+        try storage.save(record)
+        return Entry(record)
+      }
+      entries[id] = updated
+      if loading == id { open(id) }
+    } catch { ask("无法重命名", error.localizedDescription) }
+  }
   func config(for id: UUID) throws -> IndependentConfig {
     if let room = rooms[id] { return room.independent }
     return try io.sync { try storage.read(id).config }
@@ -295,6 +363,7 @@ final class GroupHistory: ObservableObject {
         record.config = record.config.updating(gpt: gpt, gemini: gemini)
         try storage.save(record)
       }
+      if loading == id { open(id) }
     } catch {
       ask("无法更新模型设置", error.localizedDescription)
     }
@@ -314,6 +383,7 @@ final class GroupHistory: ObservableObject {
     bookmarks[id] = nil
     deleted.insert(id)
     entries[id] = nil
+    clearUnread(id)
     let room = rooms.removeValue(forKey: id)
     room?.followUps.removeAll()
     room?.followUpTimer?.invalidate()

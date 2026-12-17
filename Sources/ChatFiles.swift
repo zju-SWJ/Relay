@@ -22,8 +22,11 @@ func readableFile(_ url: URL) -> Bool {
     } == true
 }
 
+private let supportedImageTypes = Set(CGImageSourceCopyTypeIdentifiers() as? [String] ?? [])
+
 func isChatImage(_ url: URL) -> Bool {
-  UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+  guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+  return type.conforms(to: .image) && supportedImageTypes.contains(type.identifier)
 }
 
 // Only files selected for this question become image inputs. Historical references
@@ -63,7 +66,8 @@ extension Room {
 
   func addImage(_ data: Data) {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, previewOptions as CFDictionary)
+        ?? CGImageSourceCreateImageAtIndex(source, 0, nil),
       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     else {
       fileProblem = "无法读取粘贴的图片。"
@@ -134,6 +138,7 @@ extension Room {
     }
     group.notify(queue: .main) { [self] in
       loadingFiles -= items.count
+      guard groups.rooms[id] === self else { return }
       var problem = ""
       for (i, data) in results.enumerated() {
         guard let data else {
@@ -270,7 +275,9 @@ struct ReplyFileLinks: ViewModifier {
       let config = NSWorkspace.OpenConfiguration()
       config.promptsUserIfNeeded = false
       NSWorkspace.shared.open(file, configuration: config) { _, error in
-        if let error { problem = error.localizedDescription + "\n" + file.path }
+        if let error {
+          DispatchQueue.main.async { problem = error.localizedDescription + "\n" + file.path }
+        }
       }
       return .handled
     })

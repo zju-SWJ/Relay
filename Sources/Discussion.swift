@@ -297,7 +297,9 @@ struct Discussion: Codable {
   }
 
   func canReissue(_ target: Participant, for line: DiscussionLine) -> Bool {
-    !lines.contains {
+    let explicit = Self.stripMentions(line.text).recipients
+    guard explicit.isEmpty || explicit.contains(target) else { return false }
+    return !lines.contains {
       $0.speaker == target.rawValue && $0.questionID == line.id && $0.followUpTo == nil
     }
   }
@@ -546,6 +548,7 @@ struct MentionQuery: Equatable {
   }
   var notice = ""
   var interruptedTargets = [Participant]()
+  @ObservationIgnored var interruptedQuestions = [Participant: UUID]()
   var window: NSWindow? { groups.active === self ? groups.window : nil }
 
   init(independent config: IndependentConfig, id: UUID = UUID()) {
@@ -571,13 +574,15 @@ struct MentionQuery: Equatable {
   }
   // Set an explicit single @mention (or nil for all) while preserving the rest of the draft.
   func setRecipient(_ target: Participant?) {
-    if let target, suggestion != nil {
-      complete(target)
-      focusDraft = true
-      return
+    var draft = input
+    if let query = suggestion, let range = Range(query.range, in: draft) {
+      draft.removeSubrange(range)
+      if query.range.location + query.range.length == input.utf16.count && draft.last == " " {
+        draft.removeLast()
+      }
     }
     suggestion = nil
-    var remaining = input[...]
+    var remaining = draft[...]
     while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
     while remaining.first == "@" || remaining.first == "＠" {
       guard
@@ -593,10 +598,9 @@ struct MentionQuery: Equatable {
     }
     let body = String(remaining)
     if let target {
-      if explicitRecipients != [target] {
-        input = "@" + target.rawValue + " " + body
-      }
-    } else if !explicitRecipients.isEmpty {
+      let updated = "@" + target.rawValue + " " + body
+      if input != updated { input = updated }
+    } else if input != body {
       input = body
     }
     focusDraft = true
@@ -610,14 +614,17 @@ struct MentionQuery: Equatable {
     guard let query = suggestion, let range = Range(query.range, in: input) else { return }
     var body = input
     body.removeSubrange(range)
-    if query.range.location + query.range.length == input.utf16.count && body.last == " " {
+    let stripped = parse(body)
+    if query.range.location + query.range.length == input.utf16.count && body.last == " "
+      && !stripped.body.isEmpty
+    {
       body.removeLast()
     }
     suggestion = nil
-    let prefix =
-      parse(body).recipients.contains(model)
-      ? "" : "@" + model.rawValue + " "
-    input = prefix + body
+    let prefix = stripped.recipients.contains(model) ? "" : "@" + model.rawValue + " "
+    var result = prefix + body
+    if parse(result).body.isEmpty && !result.hasSuffix(" ") { result += " " }
+    input = result
     suggestion = nil
   }
   func mentionKey(_ key: UInt16, marked: Bool = false) -> Bool {
@@ -675,6 +682,8 @@ struct MentionQuery: Equatable {
     input = ""
     notice = ""
     interruptedTargets.removeAll()
+    interruptedQuestions.removeAll()
+    groups.clearUnread(id)
     for q in batch {
       pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
     }
@@ -684,29 +693,43 @@ struct MentionQuery: Equatable {
 
   func dismissInterrupted() {
     interruptedTargets.removeAll()
+    interruptedQuestions.removeAll()
     notice = ""
+    groups.save(self)
   }
 
   func resendInterrupted(_ requested: [Participant]? = nil) {
-    let candidates = (requested ?? interruptedTargets).filter {
-      interruptedTargets.contains($0) && pending[$0] == nil
+    let desired = (requested ?? interruptedTargets).filter { interruptedTargets.contains($0) }
+    let candidates = desired.filter { pending[$0] == nil }
+    guard !candidates.isEmpty else {
+      if desired.isEmpty && requested == nil {
+        interruptedTargets.removeAll()
+        interruptedQuestions.removeAll()
+      }
+      return
     }
-    guard !candidates.isEmpty, let line = discussion.lastQuestion() else {
+    guard let line = discussion.lastQuestion() else {
       interruptedTargets.removeAll()
+      interruptedQuestions.removeAll()
       return
     }
     do { try Draft.validateFiles(line.files ?? []) }
     catch { fileProblem = (error as? Fail)?.description ?? "原问题的附件已不可用，无法重发。"; return }
     let batch = discussion.reissue(candidates, for: line, inlineImages: true)
     guard !batch.isEmpty else {
-      interruptedTargets.removeAll()
-      notice = ""
+      for p in candidates {
+        interruptedTargets.removeAll { $0 == p }
+        interruptedQuestions.removeValue(forKey: p)
+      }
+      if interruptedTargets.isEmpty { notice = "" }
+      groups.save(self)
       return
     }
     fileProblem = ""
     lastActivity = Date()
     for q in batch {
       interruptedTargets.removeAll { $0 == q.target }
+      interruptedQuestions.removeValue(forKey: q.target)
       pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
     }
     notice = interruptedTargets.isEmpty
@@ -736,18 +759,24 @@ struct MentionQuery: Equatable {
     let report = pending[q.target].map { RunReport(seconds: $0.elapsed, context: context) }
     let count = discussion.lines.count
     discussion.accept(q, reply: reply, setting: setting ?? pending[q.target]?.setting, report: report, files: files)
+    let added = discussion.lines.count > count
     if q.followUpTo != nil {
-      if discussion.lines.count > count { lastActivity = Date() }
+      if added { lastActivity = Date() }
       else { notice = "\(q.target.rawValue) 已检查，暂无新进展。" }
     }
     pending[q.target] = nil
     groups.save(self)
+    // Only mark unread once every running reply in this room has finished.
+    if pending.values.allSatisfy({ $0.paused != nil }), q.followUpTo == nil || added {
+      groups.markUnread(self)
+    }
   }
   func pause(_ target: Participant, _ message: String) {
     pending[target]?.choice = nil
     pending[target]?.resetActivity()
     pending[target]?.paused = message
     groups.save(self)
+    groups.markUnread(self)
   }
 
   func skip(_ target: Participant) {
@@ -758,6 +787,8 @@ struct MentionQuery: Equatable {
       if input.isEmpty && attachments.isEmpty && draftQuotes.isEmpty {
         draftQuotes = q.line.quotes
         discussion.discard(q)
+        interruptedTargets.removeAll { interruptedQuestions[$0] == q.line.id }
+        interruptedQuestions = interruptedQuestions.filter { $0.value != q.line.id }
         attachments = q.line.files ?? []
         input = q.parallel ? q.text : "@" + target.rawValue + " " + q.text
         notice = "问题已放回输入框，未共享。"

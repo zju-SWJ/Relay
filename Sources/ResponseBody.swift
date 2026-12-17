@@ -71,8 +71,9 @@ struct ReplyMarkdown {
   let parts: [Part]
 
   private static let tokens = try! NSRegularExpression(pattern:
-    #"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\z)|(`+)[^`\n]*?\2|(?<!\\)(\$\$.+?\$\$|\$(?![\s$])[^\n$]+?(?<![\s，。、：；！？])\$(?![\d\\])|\\\(.+?\\\)|\\\[.+?\\\])"#)
+    #"(?ms)^ {0,3}(`{3,})[^`\n]*\n.*?(?:^ {0,3}\1`*[ \t]*$|\z)|^ {0,3}(~{3,})[^\n]*\n.*?(?:^ {0,3}\2~*[ \t]*$|\z)|(`+)[^`\n]*?\3|(?<!\\)(\$\$.+?\$\$|\$(?![\s$])(?:\\\$|[^\n$])+?(?<![\s，。、：；！？])\$(?![\d\\])|\\\(.+?\\\)|\\\[.+?\\\])"#)
   private static let strong = try! NSRegularExpression(pattern: #"(?<![\\*])\*\*(?!\s|\*)([^\n]*?\S)\*\*(?!\*)"#)
+  private static let emptyCell = try! NSRegularExpression(pattern: #"(?<=\|)[ \t]*(?=\|)"#)
   private final class CacheBox {
     let parts: [Part]
     init(_ parts: [Part]) { self.parts = parts }
@@ -95,36 +96,82 @@ struct ReplyMarkdown {
     var parts = [Part]()
     let source = input as NSString
     var equations = [Unicode.Scalar: String]()
+    var protected = [(Unicode.Scalar, String)]()
     var next = 0xF0000
     let used = Set(input.unicodeScalars.filter { $0.value >= next })
     let adjustBold = input.contains("**") && !input.contains("\u{200A}")
-    func prose(_ s: String) -> String {
-      // CommonMark treats stars next to CJK punctuation as literal. Preserve empty table cells.
-      let text = adjustBold ? Self.strong.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
-        withTemplate: "\u{200A}**$1**\u{200A}") : s
+    func nextScalar() -> Unicode.Scalar? {
+      while let scalar = Unicode.Scalar(next), used.contains(scalar) { next += 1 }
+      guard let key = Unicode.Scalar(next) else { return nil }
+      next += 1
+      return key
+    }
+    func isStandaloneMath(range: NSRange) -> Bool {
+      var i = range.location
+      while i > 0 {
+        let ch = source.character(at: i - 1)
+        if ch == 10 { break }
+        if ch != 32 && ch != 9 { return false }
+        i -= 1
+      }
+      var j = NSMaxRange(range)
+      while j < source.length {
+        let ch = source.character(at: j)
+        if ch == 10 { break }
+        if ch != 32 && ch != 9 && ch != 13 { return false }
+        j += 1
+      }
+      return true
+    }
+    func padEmptyTableCells(_ text: String) -> String {
       guard text.contains("|") else { return text }
-      return text.replacingOccurrences(of: #"(?<=\|)[ \t]*(?=\|)"#, with: "\u{200B}", options: .regularExpression)
+      return text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+        let s = String(line)
+        guard s.contains("|"), !s.hasPrefix("    "), !s.hasPrefix("\t") else { return s }
+        return Self.emptyCell.stringByReplacingMatches(
+          in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\u{200B}")
+      }.joined(separator: "\n")
     }
     var start = 0
     var result = ""
     func flush() {
-      if !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        parts.append(.markdown(result, Inline(equations: equations, adjustBold: adjustBold)))
+      guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        equations = [:]
+        protected = []
+        result = ""
+        return
       }
+      // Run strong-span normalization across the full block with inline code/math
+      // replaced by single-scalar placeholders so `**foo `code`**` never corrupts.
+      var processed = adjustBold
+        ? Self.strong.stringByReplacingMatches(
+          in: result, range: NSRange(result.startIndex..., in: result),
+          withTemplate: "\u{200A}**$1**\u{200A}")
+        : result
+      processed = padEmptyTableCells(processed)
+      for (key, raw) in protected {
+        processed = processed.replacingOccurrences(of: String(key), with: raw)
+      }
+      parts.append(.markdown(processed, Inline(equations: equations, adjustBold: adjustBold)))
       equations = [:]
+      protected = []
       result = ""
     }
     for match in Self.tokens.matches(in: input, range: NSRange(location: 0, length: source.length)) {
-      result += prose(source.substring(with: NSRange(location: start, length: match.range.location - start)))
+      result += source.substring(with: NSRange(location: start, length: match.range.location - start))
       let raw = source.substring(with: match.range)
       start = NSMaxRange(match.range)
-      guard match.range(at: 3).location != NSNotFound else { result += raw; continue }
-      while let scalar = Unicode.Scalar(next), used.contains(scalar) { next += 1 }
-      guard let key = Unicode.Scalar(next) else { result += raw; continue }
-      next += 1
-      let standalone = Formula.isDisplay(raw)
-        && (match.range.location == 0 || source.character(at: match.range.location - 1) == 10)
-        && (start == source.length || source.character(at: start) == 10)
+      if match.range(at: 4).location == NSNotFound {
+        if let key = nextScalar() {
+          protected.append((key, raw))
+          result.unicodeScalars.append(key)
+        } else {
+          result += raw
+        }
+        continue
+      }
+      guard let key = nextScalar() else { result += raw; continue }
+      let standalone = Formula.isDisplay(raw) && isStandaloneMath(range: match.range)
       if standalone, let formula = Formula.render(raw, size: 19) {
         flush()
         parts.append(.display(raw, formula))
@@ -133,7 +180,7 @@ struct ReplyMarkdown {
         result.unicodeScalars.append(key)
       }
     }
-    result += prose(source.substring(from: start))
+    result += source.substring(from: start)
     flush()
     self.parts = parts
   }
@@ -147,15 +194,31 @@ struct ReplyMarkdown {
       var parsed = (try? parser.attributedString(for: input)) ?? AttributedString(input)
       // Relay previews local attachments separately. Do not load remote images.
       parsed.imageURL = nil
-      guard adjustBold || !equations.isEmpty else { return parsed }
+      let stripZWSP = input.contains("\u{200B}")
+      guard adjustBold || stripZWSP || !equations.isEmpty else { return parsed }
       // Keep the source indices valid while replacing attachments.
       var output = AttributedString()
       var start = parsed.startIndex
       for i in parsed.unicodeScalars.indices {
         let scalar = parsed.unicodeScalars[i]
-        guard equations[scalar] != nil || (adjustBold && scalar == "\u{200A}") else { continue }
+        guard equations[scalar] != nil || (adjustBold && scalar == "\u{200A}")
+          || (stripZWSP && scalar == "\u{200B}")
+        else { continue }
+        let nextIdx = parsed.unicodeScalars.index(after: i)
+        if scalar == "\u{200B}" {
+          let attrs = parsed[i..<nextIdx].runs.first!.attributes
+          let isCode = attrs.inlinePresentationIntent?.contains(.code) == true ||
+            attrs.presentationIntent?.components.contains {
+              if case .codeBlock = $0.kind { return true }
+              return false
+            } == true
+          guard isCode else { continue }
+          output.append(AttributedString(parsed[start..<i]))
+          start = nextIdx
+          continue
+        }
         output.append(AttributedString(parsed[start..<i]))
-        start = parsed.unicodeScalars.index(after: i)
+        start = nextIdx
         guard let item = equations[scalar] else { continue }
         let range = i..<start
         var attributes = parsed[range].runs.first!.attributes
@@ -246,45 +309,48 @@ private struct ReplyTable: StructuredText.TableStyle {
     return contentWidth > width + 1
   }
 
-  func makeBody(configuration: Configuration) -> some View {
-    // Textual's Overflow isolates selection. Keep cells in the surrounding
-    // paragraph selection so a drag across the table also copies its rows.
-    // Disable horizontal scrolling when the table fits so macOS trackpad gestures
-    // pass straight through to the outer transcript scroll view.
-    ScrollView(.horizontal) {
-      ZStack(alignment: .topLeading) {
-        // Keep the horizontal ScrollView height in sync when wrapping changes row heights.
-        Color.clear.frame(width: 0, height: contentSize?.height)
-        ReplyTableLayout(width: width) {
-          configuration.label
-            .padding(.bottom, 1)
-            .textual.tableOverlay { layout in
-              Canvas { context, _ in
-                for i in layout.rowIndices {
-                  let row = layout.rowBounds(i)
-                  let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
-                  context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
-                }
-              }
+  private func grid(_ configuration: Configuration) -> some View {
+    ReplyTableLayout(width: width) {
+      configuration.label
+        .padding(.bottom, 1)
+        .textual.tableOverlay { layout in
+          Canvas { context, _ in
+            for i in layout.rowIndices {
+              let row = layout.rowBounds(i)
+              let rule = CGRect(x: row.minX, y: row.maxY, width: row.width, height: 1)
+              context.fill(Path(rule), with: .color(.primary.opacity(i == 0 ? 0.16 : 0.08)))
             }
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGSize.self, of: \.size) { _, new in
-          guard new.height > 0 else { return }
-          if contentSize == nil || abs((contentSize?.height ?? 0) - new.height) > 0.5
-            || abs((contentSize?.width ?? 0) - new.width) > 0.5
-          {
-            contentSize = new
           }
         }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .onGeometryChange(for: CGSize.self, of: \.size) { _, new in
+      guard new.height > 0 else { return }
+      if contentSize == nil || abs((contentSize?.height ?? 0) - new.height) > 0.5
+        || abs((contentSize?.width ?? 0) - new.width) > 0.5
+      {
+        contentSize = new
       }
     }
-    .scrollDisabled(!overflows)
-    .frame(height: contentSize?.height)
-    .fixedSize(horizontal: false, vertical: true)
-    .defaultScrollAnchor(.center, for: .alignment)
-    .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.width }) { _, new in
+  }
+
+  func makeBody(configuration: Configuration) -> some View {
+    // Keep fitting tables directly inside the surrounding selection surface with zero
+    // nested scroll view. Only overflowing wide tables use Textual's Overflow so
+    // NSTextInteractionView yields horizontal scrolling and scrollbar dragging to them.
+    Group {
+      if overflows {
+        Overflow { _ in
+          grid(configuration)
+        }
+      } else {
+        grid(configuration)
+          .frame(maxWidth: .infinity, alignment: .center)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onGeometryChange(for: CGFloat.self, of: \.size.width) { _, new in
       if new > 0, abs((width ?? 0) - new) > 0.5 { width = new }
     }
     .textual.tableCellSpacing(horizontal: 1, vertical: 1)
@@ -382,10 +448,12 @@ enum StreamingMarkdown {
       if !text.isEmpty { stable.append(text) }
       current.removeAll(keepingCapacity: true)
     }
-    func fencePrefix(_ trimmed: Substring) -> (Character, Int)? {
+    func fencePrefix(_ trimmed: Substring, opening: Bool) -> (Character, Int)? {
       guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
       let count = trimmed.prefix { $0 == first }.count
-      return count >= 3 ? (first, count) : nil
+      guard count >= 3 else { return nil }
+      if opening && first == "`" && trimmed.dropFirst(count).contains("`") { return nil }
+      return (first, count)
     }
 
     var index = input.startIndex
@@ -399,7 +467,8 @@ enum StreamingMarkdown {
 
       if let open = fence {
         current.append(line)
-        if hasNewline, let close = fencePrefix(trimmed), close.0 == open.char, close.1 >= open.count,
+        if hasNewline, let close = fencePrefix(trimmed, opening: false), close.0 == open.char,
+          close.1 >= open.count,
           trimmed.dropFirst(close.1).allSatisfy({ $0 == " " || $0 == "\t" })
         {
           fence = nil
@@ -409,7 +478,7 @@ enum StreamingMarkdown {
       }
       if let closeToken = mathFence {
         current.append(line)
-        if stripped == closeToken || stripped.hasSuffix(closeToken) {
+        if stripped.contains(closeToken) {
           mathFence = nil
           flushStable()
         }
@@ -419,7 +488,7 @@ enum StreamingMarkdown {
         flushStable()
         continue
       }
-      if let open = fencePrefix(trimmed) {
+      if let open = fencePrefix(trimmed, opening: true) {
         flushStable()
         fence = open
         current.append(line)
@@ -474,7 +543,11 @@ struct ResponseBody: View, Equatable {
         switch parts[i] {
         case let .markdown(markup, parser):
           if streaming {
-            StructuredText(markup, parser: parser)
+            if parser.equations.isEmpty {
+              StructuredText(markup, parser: parser)
+            } else {
+              StructuredText(markup, parser: parser).id(parser.equations)
+            }
           } else {
             StructuredText(markup, parser: parser).modifier(SelectionSync()).id(text)
           }

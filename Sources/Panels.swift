@@ -88,7 +88,7 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   private func handleShortcut(_ event: NSEvent) -> Bool {
     guard event.type == .keyDown, let commandHandler, attachedSheet == nil, !editingKeys,
       (firstResponder as? NSTextView)?.hasMarkedText() != true,
-      let chord = Chord.capture(event), let action = keyBindings.workspaceAction(for: chord)
+      let action = keyBindings.workspaceAction(for: event)
     else { return false }
     if event.isARepeat && action != .previous && action != .next { return true }
     if action == .quote {
@@ -122,6 +122,7 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   }
   var becameKey: (() -> Void)?
   var customTrafficLights = false
+  var hideAfterExitingFullScreen = false
   func alignTrafficLights() {
     guard customTrafficLights, !styleMask.contains(.fullScreen) else { return }
     let originX: CGFloat = 18
@@ -138,7 +139,13 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   }
   func windowDidResize(_ notification: Notification) { alignTrafficLights() }
   func windowDidEndLiveResize(_ notification: Notification) { alignTrafficLights() }
-  func windowDidExitFullScreen(_ notification: Notification) { alignTrafficLights() }
+  func windowDidExitFullScreen(_ notification: Notification) {
+    alignTrafficLights()
+    if hideAfterExitingFullScreen {
+      hideAfterExitingFullScreen = false
+      orderOut(nil)
+    }
+  }
   func windowDidResignKey(_ notification: Notification) { alignTrafficLights() }
   func windowDidUpdate(_ notification: Notification) { alignTrafficLights() }
   func windowDidBecomeKey(_ notification: Notification) {
@@ -195,14 +202,14 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if handleShortcut(event) { return true }
-    if commandHandler != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command] {
-      if event.charactersIgnoringModifiers == "w" { performClose(nil); return true }
-      if event.charactersIgnoringModifiers == "v", let room = composingRoom?(), room.composing,
+    let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+    let key = event.charactersIgnoringModifiers?.lowercased()
+    if commandHandler != nil, mods == [.command] {
+      if key == "w" { performClose(nil); return true }
+      if key == "v", let room = composingRoom?(), room.composing,
         room.pasteAttachments(.general) { return true }
     }
-    if firstResponder is NSTextView,
-      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
-      let key = event.charactersIgnoringModifiers,
+    if firstResponder is NSTextView, mods == [.command], let key,
       let action = ["v": "paste:", "a": "selectAll:", "c": "copy:", "x": "cut:", "z": "undo:"][key]
     {
       return NSApp.sendAction(NSSelectorFromString(action), to: nil, from: self)

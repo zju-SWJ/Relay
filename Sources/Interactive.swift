@@ -166,8 +166,8 @@ final class CLIJob {
     cancelled = true
     let request = waiting
     lock.unlock()
+    terminateProcess(process)
     request?.cancel()
-    if process.isRunning { process.terminate() }
   }
   private func ask(_ raw: JSON) throws -> [String] {
     try ask(ChoicePrompt(raw))
@@ -176,8 +176,9 @@ final class CLIJob {
     let request = ChoiceWait(prompt)
     lock.lock()
     if cancelled || !process.isRunning {
+      let stopped = cancelled
       lock.unlock()
-      throw Skip()
+      throw stopped ? Skip() : Fail("模型连接已结束，未收到完整回复。")
     }
     waiting = request
     lock.unlock()
@@ -187,7 +188,12 @@ final class CLIJob {
       waiting = nil
       lock.unlock()
     }
-    return try request.wait()
+    do {
+      return try request.wait()
+    } catch is Skip {
+      let stopped = lock.withLock { cancelled }
+      throw stopped ? Skip() : Fail("模型连接已结束，未收到完整回复。")
+    }
   }
   private func askText(_ data: JSON) throws -> String {
     let selected = try ask(data)
@@ -201,6 +207,12 @@ final class CLIJob {
       if name == "session/prompt" || name == "turn/start" { activity.update(.waiting) }
     }, onEvent: handle)
   }
+  private static func isMeaningful(_ value: Any) -> Bool {
+    if value is NSNull { return false }
+    if let text = value as? String { return !text.isEmpty }
+    if let dict = value as? JSON { return !dict.isEmpty }
+    return true
+  }
   private func permissionOutcome(_ params: JSON) throws -> JSON {
     let cancel: JSON = ["outcome": "cancelled"]
     guard !turn.isEmpty, params["sessionId"] as? String == session else { return cancel }
@@ -211,7 +223,7 @@ final class CLIJob {
       return cancel
     }
     if let matching = geminiCalls[id] {
-      call.merge(matching) { current, _ in current }
+      call.merge(matching) { current, cached in Self.isMeaningful(current) ? current : cached }
     }
     guard let permission = ToolPermission(call, options: params["options"] as? [JSON] ?? []) else {
       permissionIssue = "Gemini 未提供操作详情或单次授权选项，未授权。"
@@ -227,8 +239,9 @@ final class CLIJob {
     return ["outcome": "selected", "optionId": reject]
   }
   private func handle(_ msg: JSON) throws {
-    guard let method = msg["method"] as? String, let p = msg["params"] as? JSON else { return }
-    if let id = msg["id"] {
+    guard let method = msg["method"] as? String else { return }
+    let p = msg["params"] as? JSON ?? [:]
+    if let id = msg["id"], !(id is NSNull) {
       if acp && method == "session/request_permission" {
         let outcome = try permissionOutcome(p)
         try rpc.send(["id": id, "result": ["outcome": outcome]])
@@ -292,7 +305,9 @@ final class CLIJob {
         if status == "completed" || status == "failed" {
           geminiCalls[id] = nil
         } else {
-          let details = update.filter { ["rawInput", "kind", "title"].contains($0.key) }
+          let details = update.filter {
+            ["rawInput", "kind", "title"].contains($0.key) && Self.isMeaningful($0.value)
+          }
           geminiCalls[id, default: [:]].merge(details) { _, next in next }
         }
       }
@@ -423,31 +438,43 @@ final class CLIJob {
     // Archive Relay's Codex thread when the turn ends so it stays out of Codex Desktop's sidebar.
     defer {
       turn = ""
-      if !session.isEmpty && process.isRunning {
+      if !session.isEmpty && !lock.withLock({ cancelled }) && process.isRunning {
+        let timeout = DispatchWorkItem { [process] in terminateProcess(process) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
+        defer { timeout.cancel() }
         _ = try? rpc.result("thread/archive", ["threadId": session])
       }
     }
     var args: JSON = ["threadId": session, "model": config.gpt.id, "input": try q.inputParts(gemini: false)]
     if !config.gpt.effort.isEmpty { args["effort"] = config.gpt.effort }
-    let response = try request("turn/start", args)
+    var early = [JSON]()
+    let response = try rpc.result("turn/start", args, onSent: {
+      activity.update(.waiting)
+    }, onEvent: { msg in
+      early.append(msg)
+    })
     guard let id = (response["turn"] as? JSON)?["id"] as? String else { throw Fail("GPT 未开始回复。") }
     turn = id
     acknowledge()
-    while true {
-      let msg = try rpc.next()
+    func finishIfCompleted(_ msg: JSON) throws -> Bool {
       try handle(msg)
-      if msg["method"] as? String == "turn/completed", let params = msg["params"] as? JSON,
+      guard msg["method"] as? String == "turn/completed", let params = msg["params"] as? JSON,
         params["threadId"] as? String == session,
         let t = params["turn"] as? JSON, t["id"] as? String == turn
-      {
-        if let permissionIssue, t["status"] as? String == "interrupted" {
-          throw ApprovalStopped(message: permissionIssue)
-        }
-        guard t["status"] as? String == "completed" else {
-          throw Fail((t["error"] as? JSON)?["message"] as? String ?? "GPT 本轮未完成。")
-        }
-        return
+      else { return false }
+      if let permissionIssue, t["status"] as? String == "interrupted" {
+        throw ApprovalStopped(message: permissionIssue)
       }
+      guard t["status"] as? String == "completed" else {
+        throw Fail((t["error"] as? JSON)?["message"] as? String ?? "GPT 本轮未完成。")
+      }
+      return true
+    }
+    for msg in early {
+      if try finishIfCompleted(msg) { return }
+    }
+    while true {
+      if try finishIfCompleted(try rpc.next()) { return }
     }
   }
   private func gemini(
@@ -538,6 +565,7 @@ final class CLIJob {
     } else {
       try gpt(config, q, previous, fork: fork)
     }
+    guard !lock.withLock({ cancelled }) else { throw Skip() }
     files = outputs.resolve(text, room: roomID, roots: config.roots)
     guard !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw Fail(permissionIssue ?? "未收到完整回复。")

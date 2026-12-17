@@ -20,8 +20,11 @@ enum GeminiContext {
     guard let before = modified() else { return nil }
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
-    guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
-      sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
+    guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+      return nil
+    }
+    sqlite3_busy_timeout(db, 200)
+    guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
 
     let byteBudget = 12 * 1024 * 1024
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, Int32(byteBudget))

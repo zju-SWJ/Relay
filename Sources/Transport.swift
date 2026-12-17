@@ -1,5 +1,14 @@
 import Foundation
 
+func terminateProcess(_ process: Process) {
+  guard process.isRunning else { return }
+  let pid = process.processIdentifier
+  process.terminate()
+  DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+    if process.isRunning && pid > 0 { kill(pid, SIGKILL) }
+  }
+}
+
 // One serial reader per process. A request can receive notifications and tool calls
 // before the matching response. Keep protocol decisions in the caller.
 final class RPCConnection {
@@ -23,7 +32,7 @@ final class RPCConnection {
   deinit { close() }
   func close() {
     try? input.fileHandleForWriting.close()
-    if process.isRunning { process.terminate() }
+    terminateProcess(process)
   }
   func initializeCodex(experimental: Bool = false) throws {
     var params: JSON = ["clientInfo": ["name": "relay", "version": "0.10"]]
@@ -37,6 +46,17 @@ final class RPCConnection {
     try input.fileHandleForWriting.write(
       contentsOf: JSONSerialization.data(withJSONObject: data) + Data([10]))
   }
+  private func readChunk() throws -> Data {
+    let fd = output.fileHandleForReading.fileDescriptor
+    var chunk = [UInt8](repeating: 0, count: 65536)
+    while true {
+      let n = Darwin.read(fd, &chunk, chunk.count)
+      if n > 0 { return Data(chunk[..<n]) }
+      if n == 0 { return Data() }
+      if errno == EINTR { continue }
+      throw Fail("模型连接已结束，未收到完整回复。")
+    }
+  }
   func next() throws -> JSON {
     while true {
       if let i = buffer.firstIndex(of: 10) {
@@ -45,7 +65,7 @@ final class RPCConnection {
         if let msg = try? JSONSerialization.jsonObject(with: bytes) as? JSON { return msg }
       } else {
         while true {
-          let bytes = output.fileHandleForReading.availableData
+          let bytes = try readChunk()
           guard !bytes.isEmpty else { throw Fail("模型连接已结束，未收到完整回复。") }
           buffer.append(bytes)
           if bytes.contains(10) { break }
@@ -93,20 +113,19 @@ final class CodexReader {
     }
     guard let rpc = connection else { throw Fail("无法启动 Codex") }
     let timeout = DispatchWorkItem { [process = rpc.process] in
-      if process.isRunning { process.terminate() }
+      terminateProcess(process)
     }
     DispatchQueue.global().asyncAfter(deadline: .now() + 12, execute: timeout)
     defer { timeout.cancel() }
     do {
       if fresh { try rpc.initializeCodex() }
-      return try rpc.request(method, params)
+      return try rpc.result(method, params)
     } catch {
       connection = nil
       throw error
     }
   }
   func models() throws -> [ModelOption] {
-    let msg = try request("model/list", [:])
-    return ModelOption.codex(msg["result"] as? JSON ?? [:])
+    ModelOption.codex(try request("model/list", [:]))
   }
 }

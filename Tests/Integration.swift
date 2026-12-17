@@ -1014,6 +1014,38 @@ do {
     && !reissued[0].body.contains("群聊记录") && reissued[0].body.contains("原始问题"),
     "重发沿用原问题轮次与隔离设置，不新增重复提问")
 
+  // Interrupted targets survive room switch & save, and dismiss persists
+  let persistRoom = Room(independent: mockConfig)
+  let pq = persistRoom.discussion.begin([.gpt, .gemini], "切走再切回仍可重发", explicit: false)
+  persistRoom.pending[.gpt] = Pending(question: pq[0], setting: fakeOption.detail)
+  let restoredPersist = GroupRecord(persistRoom).restored()
+  groups.select(restoredPersist)
+  let tempOther = Room(independent: mockConfig)
+  tempOther.input = "临时切换"
+  groups.select(tempOther)
+  check(waitUntil { groups.rooms[restoredPersist.id] == nil }, "切换后卸载未重发的对话")
+  groups.open(restoredPersist.id)
+  check(waitUntil { groups.active?.id == restoredPersist.id }, "切回被中断的对话")
+  check(groups.active?.interruptedTargets == [.gpt], "切走再切回后保留中断重发按钮")
+  groups.active?.dismissInterrupted()
+  groups.select(tempOther)
+  check(waitUntil { groups.rooms[restoredPersist.id] == nil }, "忽略后卸载对话")
+  groups.open(restoredPersist.id)
+  check(waitUntil { groups.active?.id == restoredPersist.id }, "重新打开已忽略的对话")
+  check(groups.active?.interruptedTargets.isEmpty == true && groups.active?.notice.isEmpty == true,
+    "忽略中断提示会持久化")
+  groups.forget(restoredPersist.id)
+  groups.forget(tempOther.id)
+
+  // Interleaved turn: GPT interrupted on Q1 while Gemini got explicit Q2 must not reissue Q2 to GPT
+  let interleaved = Room(independent: mockConfig)
+  let q1 = interleaved.discussion.begin([.gpt], "第一问只给 GPT", explicit: true)[0]
+  interleaved.pending[.gpt] = Pending(question: q1, setting: fakeOption.detail)
+  let q2 = interleaved.discussion.begin([.gemini], "第二问只给 Gemini", explicit: true)[0]
+  interleaved.discussion.accept(q2, reply: "Gemini 答复")
+  let restoredInterleaved = GroupRecord(interleaved).restored()
+  check(restoredInterleaved.interruptedTargets.isEmpty, "跨轮次中断不把其他模型的提问错发给 GPT")
+
   // Both sides interrupted: retry Gemini first, then GPT
   try Data().write(to: releaseFile)
   defer { try? FileManager.default.removeItem(at: releaseFile) }
@@ -1037,5 +1069,42 @@ do {
   check(restoredBoth.discussion.lines.contains { $0.speaker == "GPT" && $0.parallelID == bothQs[0].line.id },
     "GPT 重发回复归属同一提问轮次")
   groups.forget(restoredBoth.id)
+}
+do {
+  // Double question in background: start in bg, then switch to fg before replies arrive.
+  let bg = Room(independent: mockConfig)
+  let fg = Room(independent: mockConfig)
+  groups.select(bg)
+  let dual = bg.discussion.begin(Participant.allCases, "双问测试", explicit: false)
+  for q in dual { bg.pending[q.target] = Pending(question: q, setting: fakeOption.detail) }
+  groups.select(fg)
+  groups.isViewingOverride = { $0 === fg }
+  defer { groups.isViewingOverride = nil }
+
+  // First model finishing must NOT set unread; second finishing sets unread.
+  bg.finish(dual[0], reply: "GPT 先回完")
+  check(!groups.unread.contains(bg.id), "双问只完成一半时不亮未读红点")
+  bg.finish(dual[1], reply: "Gemini 也回完")
+  check(groups.unread.contains(bg.id), "双问全部完成后在后台亮起未读红点")
+
+  // Selecting the unread room clears its red dot.
+  groups.select(bg)
+  check(!groups.unread.contains(bg.id), "切回查看后清除未读红点")
+
+  // Foreground room currently being viewed never gets marked unread.
+  let fgQ = fg.discussion.begin([.gpt], "前台测试", explicit: true)[0]
+  fg.pending[.gpt] = Pending(question: fgQ, setting: fakeOption.detail)
+  fg.finish(fgQ, reply: "前台回复")
+  check(!groups.unread.contains(fg.id), "正在查看当前对话时不亮未读红点")
+
+  // Paused background turn marks unread, and deleting clears unread.
+  groups.select(fg)
+  let bgQ = bg.discussion.begin([.gpt], "暂停测试", explicit: true)[0]
+  bg.pending[.gpt] = Pending(question: bgQ, setting: fakeOption.detail)
+  bg.pause(.gpt, "连接断开")
+  check(groups.unread.contains(bg.id), "后台任务暂停时标为未读")
+  groups.forget(bg.id)
+  check(!groups.unread.contains(bg.id), "删除对话同时清理未读标记")
+  groups.forget(fg.id)
 }
 print("Relay passed \(count) checks")
