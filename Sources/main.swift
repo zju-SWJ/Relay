@@ -22,39 +22,35 @@ let app = NSApplication.shared
   }
 #endif
 
+private let logQueue = DispatchQueue(label: "Relay.log", qos: .utility)
+private let logTimestamp = ISO8601DateFormatter()
+
 func log(_ line: String) {
-  let m = ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
-  let u = base.appendingPathComponent("relay.log")
-  if !FileManager.default.fileExists(atPath: u.path) {
-    FileManager.default.createFile(atPath: u.path, contents: nil)
-  }
-  if let h = try? FileHandle(forWritingTo: u) {
-    h.seekToEndOfFile()
-    h.write(Data(m.utf8))
-    try? h.close()
+  let now = Date()
+  logQueue.async {
+    let entry = logTimestamp.string(from: now) + " " + line + "\n"
+    let url = base.appendingPathComponent("relay.log")
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let size = attrs[.size] as? NSNumber, size.intValue > 2 * 1024 * 1024
+    {
+      try? FileManager.default.removeItem(at: url)
+    }
+    let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+    guard fd >= 0 else { return }
+    defer { Darwin.close(fd) }
+    entry.withCString { ptr in
+      _ = Darwin.write(fd, ptr, strlen(ptr))
+    }
   }
 }
 
-struct Fail: Error, CustomStringConvertible {
+struct Fail: Error, LocalizedError, CustomStringConvertible {
   let description: String
+  var errorDescription: String? { description }
   init(_ s: String) { description = s }
 }
 typealias JSON = [String: Any]
 struct Skip: Error {}
-
-func clipboardSnapshot(_ pb: NSPasteboard) -> [NSPasteboardItem] {
-  (pb.pasteboardItems ?? []).map { old -> NSPasteboardItem in
-    let item = NSPasteboardItem()
-    for t in old.types { if let d = old.data(forType: t) { item.setData(d, forType: t) } }
-    return item
-  }
-}
-
-func restoreClipboard(_ pb: NSPasteboard, _ saved: [NSPasteboardItem], _ version: Int) {
-  guard pb.changeCount == version else { return }
-  pb.clearContents()
-  if !saved.isEmpty { pb.writeObjects(saved) }
-}
 
 let badge = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 let menu = NSMenu()
@@ -79,7 +75,6 @@ func status(_ line: String, _ symbol: String = "⇄") {
 
 var keyBindings = ShortcutMap.load()
 var editingKeys = false
-var ready: String { "Relay" }
 let controls = AppControls()
 
 @discardableResult
@@ -95,26 +90,19 @@ func ask(_ title: String, _ message: String, confirm: String? = nil) -> Bool {
 
 final class AppControls: NSObject, NSApplicationDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if let modal = sender.modalWindow {
-      app.activate(ignoringOtherApps: true)
-      modal.makeKeyAndOrderFront(nil)
-    } else {
-      groups.present()
-    }
+    openWorkspace()
     return false
   }
 
   func rebuildMenu() {
     menu.removeAllItems()
     menu.addItem(labelRow)
-    let open = menu.addItem(withTitle: "打开 Relay", action: #selector(openWorkspace), keyEquivalent: "")
-    open.target = self
+    menu.addItem(withTitle: "打开 Relay", action: #selector(openWorkspace), keyEquivalent: "").target = self
     let fresh = menu.addItem(withTitle: "新对话…", action: #selector(openIndependent), keyEquivalent: "")
     keyBindings[.newChat].apply(to: fresh)
     fresh.target = self
     menu.addItem(.separator())
-    let settings = menu.addItem(withTitle: "快捷键设置…", action: #selector(setKeys), keyEquivalent: "")
-    settings.target = self
+    menu.addItem(withTitle: "快捷键设置…", action: #selector(setKeys), keyEquivalent: "").target = self
     menu.addItem(
       withTitle: "退出 Relay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
   }
@@ -228,7 +216,7 @@ func start() {
   }
   groups.load()
   DispatchQueue.main.async { groups.present() }
-  status(ready)
+  status("Relay")
 }
 start()
 app.run()

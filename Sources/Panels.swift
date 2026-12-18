@@ -13,11 +13,20 @@ enum ReadingWindow: String {
 // contents as a quote, or overwrite a newer copy from another application.
 func copiedSelection(on board: NSPasteboard, copy: () -> Bool) -> String? {
   let before = board.changeCount
-  let saved = clipboardSnapshot(board)
+  let saved = (board.pasteboardItems ?? []).map { old -> NSPasteboardItem in
+    let item = NSPasteboardItem()
+    for t in old.types { if let d = old.data(forType: t) { item.setData(d, forType: t) } }
+    return item
+  }
   guard board.changeCount == before, copy() else { return nil }
   let written = board.changeCount
   guard written == before + 1, board.types?.contains(.html) == true else { return nil }
-  defer { restoreClipboard(board, saved, written) }
+  defer {
+    if board.changeCount == written {
+      board.clearContents()
+      if !saved.isEmpty { board.writeObjects(saved) }
+    }
+  }
   let text = board.string(forType: .string)
   return board.changeCount == written ? text : nil
 }
@@ -123,11 +132,20 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
   var becameKey: (() -> Void)?
   var customTrafficLights = false
   var hideAfterExitingFullScreen = false
+  private static let trafficLights: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+  private static let editorActions: [String: Selector] = [
+    "v": #selector(NSText.paste(_:)),
+    "a": #selector(NSText.selectAll(_:)),
+    "c": #selector(NSText.copy(_:)),
+    "x": #selector(NSText.cut(_:)),
+    "z": Selector(("undo:")),
+  ]
+
   func alignTrafficLights() {
     guard customTrafficLights, !styleMask.contains(.fullScreen) else { return }
     let originX: CGFloat = 18
     let step: CGFloat = 23
-    for (i, kind) in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].enumerated() {
+    for (i, kind) in Self.trafficLights.enumerated() {
       guard let button = standardWindowButton(kind), let container = button.superview else { continue }
       let target = NSPoint(x: originX + CGFloat(i) * step, y: max(0, container.bounds.height - 18 - button.frame.height))
       if button.frame.origin != target { button.setFrameOrigin(target) }
@@ -147,7 +165,6 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     }
   }
   func windowDidResignKey(_ notification: Notification) { alignTrafficLights() }
-  func windowDidUpdate(_ notification: Notification) { alignTrafficLights() }
   func windowDidBecomeKey(_ notification: Notification) {
     alignTrafficLights()
     becameKey?()
@@ -162,31 +179,25 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
     }
     let area = screen.visibleFrame
     let name = "Relay-\(kind.rawValue)-\(Int(screen.frame.width))x\(Int(screen.frame.height))"
-    let size = kind.initialSize(area.size)
-    setFrame(
-      NSRect(
-        x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width,
-        height: size.height
-      ).integral, display: false)
+    func place(_ size: NSSize) {
+      setFrame(
+        NSRect(
+          x: area.midX - size.width / 2, y: area.midY - size.height / 2,
+          width: size.width, height: size.height
+        ).integral, display: false)
+    }
+    place(kind.initialSize(area.size))
     setFrameAutosaveName(name)
     if !area.contains(frame) {
-      let w = min(area.width, frame.width)
-      let h = min(area.height, frame.height)
-      setFrame(
-        NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h).integral,
-        display: false)
+      place(NSSize(width: min(area.width, frame.width), height: min(area.height, frame.height)))
     }
   }
-  func present<Content: View>(_ content: Content, reading: ReadingWindow? = nil, fitContent: Bool = false) {
+  func present<Content: View>(_ content: Content, fitContent: Bool = false) {
     let host = NSHostingView(rootView: content)
     host.sizingOptions = fitContent ? [.minSize, .maxSize] : [.minSize]
     contentView = host
-    if let reading {
-      fitForReading(reading)
-    } else {
-      setContentSize(host.fittingSize)
-      center()
-    }
+    setContentSize(host.fittingSize)
+    center()
     app.activate(ignoringOtherApps: true)
     defer {
       orderOut(nil)
@@ -210,9 +221,9 @@ final class RelayWindow: NSWindow, NSWindowDelegate {
         room.pasteAttachments(.general) { return true }
     }
     if firstResponder is NSTextView, mods == [.command], let key,
-      let action = ["v": "paste:", "a": "selectAll:", "c": "copy:", "x": "cut:", "z": "undo:"][key]
+      let action = Self.editorActions[key]
     {
-      return NSApp.sendAction(NSSelectorFromString(action), to: nil, from: self)
+      return NSApp.sendAction(action, to: nil, from: self)
     }
     return super.performKeyEquivalent(with: event)
   }

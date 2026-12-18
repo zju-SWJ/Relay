@@ -57,6 +57,9 @@ for line in sys.stdin:
         target = params["threadId"]
         arch = pathlib.Path("archived-threads")
         if arch.exists() and target in arch.read_text(encoding="utf-8").splitlines():
+            hits = pathlib.Path("resume-archived-hits")
+            count = int(hits.read_text(encoding="utf-8").strip() or "0") if hits.exists() else 0
+            hits.write_text(str(count + 1), encoding="utf-8")
             emit(id=request["id"], error={"message": f"session {target} is archived. Run `codex unarchive {target}` to unarchive it first."})
             continue
         if pathlib.Path("writer-busy").exists():

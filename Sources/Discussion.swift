@@ -125,10 +125,10 @@ struct Discussion: Codable {
 
   // Build 27 and earlier sent unnumbered questions. Keep their original ordering,
   // without assigning a round to imported excerpts or clarification answers.
-  private func priorTurns() -> [UUID: Int] {
+  func turnNumbers() -> [UUID: Int] {
     var turns = [UUID: Int]()
     let linked = Set(lines.compactMap { $0.questionID ?? $0.choiceFor })
-    for item in lines where item.speaker == "我" && item.regarding == nil {
+    for item in lines where item.speaker == "我" && item.regarding == nil && item.choiceFor == nil {
       if let number = item.turnNumber {
         turns[item.id] = number
       } else if item.sharingAtSend != nil || item.doubleQuestion || linked.contains(item.id) {
@@ -172,9 +172,6 @@ struct Discussion: Codable {
       }
     }
 
-    func quote(_ item: DiscussionLine, _ role: String, _ text: String) -> HistoryEntry {
-      HistoryEntry(line: item, label: role, content: text)
-    }
     func content(_ item: DiscussionLine) -> String {
       let paths = item.files.map { extraPaths($0, in: item.text) } ?? []
       return ([item.text] + paths).filter { !$0.isEmpty }.joined(separator: "\n")
@@ -186,7 +183,7 @@ struct Discussion: Codable {
       guard missing || !replies.isEmpty else { continue }
       guard let turn = turns[item.id] else {
         let reference = item.regarding.map { "（回应" + $0 + "）" } ?? ""
-        blocks.append([quote(item, item.speaker, reference + content(item))])
+        blocks.append([HistoryEntry(line: item, label: item.speaker, content: reference + content(item))])
         continue
       }
 
@@ -200,13 +197,13 @@ struct Discussion: Codable {
         if original.isEmpty || ["@GPT", "@Gemini", "@GPT @Gemini"].contains(original) {
           original += "（请接着讨论）"
         }
-        parts.append(quote(item, "第 \(turn) 轮 · 我的原问题", original))
+        parts.append(HistoryEntry(line: item, label: "第 \(turn) 轮 · 我的原问题", content: original))
       }
       for reply in replies {
         let role = reply.choiceFor == nil ? reply.speaker
           : (reply.speaker == "我" ? "我的选择" : "\(reply.speaker) 追问")
         let label = reply.followUpTo == nil ? role : role + " 补充"
-        parts.append(quote(reply, "第 \(turn) 轮 · \(label)", content(reply)))
+        parts.append(HistoryEntry(line: reply, label: "第 \(turn) 轮 · \(label)", content: content(reply)))
       }
       blocks.append(parts)
     }
@@ -223,12 +220,15 @@ struct Discussion: Codable {
 
   // Preview the next shared request without issuing a turn or marking anything delivered.
   func sharingPreview(for target: Participant) -> SharedHistory {
-    catchUp(target, lines: lines.filter { !unconfirmed.contains($0.id) }, turns: priorTurns())
+    catchUp(target, lines: lines.filter { !unconfirmed.contains($0.id) }, turns: turnNumbers())
   }
 
-  static func stripMentions(_ text: String) -> (recipients: Set<Participant>, body: String) {
+  static func stripMentions(_ text: String, trimTrailing: Bool = true) -> (recipients: Set<Participant>, body: String) {
     var names = Set<Participant>()
-    var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var remaining = trimTrailing
+      ? text.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+      : text[...]
+    while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
     while remaining.first == "@" || remaining.first == "＠" {
       guard
         let name = Participant.allCases.first(where: { model in
@@ -239,10 +239,10 @@ struct Discussion: Codable {
         })
       else { break }
       names.insert(name)
-      remaining = remaining.dropFirst(name.rawValue.count + 1).trimmingCharacters(
-        in: .whitespacesAndNewlines)
+      remaining = remaining.dropFirst(name.rawValue.count + 1)
+      while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
     }
-    return (names, remaining)
+    return (names, String(remaining))
   }
 
   private static func buildRequest(
@@ -309,7 +309,7 @@ struct Discussion: Codable {
     guard !eligible.isEmpty else { return [] }
     let useSharing = line.sharingAtSend ?? sharing
     let prior = Array(lines.prefix(while: { $0.id != line.id }))
-    let turns = priorTurns()
+    let turns = turnNumbers()
     let turn = line.turnNumber ?? turns[line.id] ?? ((turns.values.max() ?? 0) + 1)
     let historyLines = useSharing ? prior.filter { !unconfirmed.contains($0.id) } : []
     let cleanText = Self.stripMentions(line.text).body
@@ -328,7 +328,7 @@ struct Discussion: Codable {
       "我", explicit ? recipients + (text.isEmpty ? "" : " " + text) : text,
       doubleQuestion: targets.count == 2)
     // Allocate once per send, before splitting into per-model requests.
-    let turns = sharing || lastIssuedTurn == nil ? priorTurns() : [:]
+    let turns = sharing || lastIssuedTurn == nil ? turnNumbers() : [:]
     let turn = (lastIssuedTurn ?? turns.values.max() ?? 0) + 1
     lastIssuedTurn = turn
     line.turnNumber = turn
@@ -368,7 +368,7 @@ struct Discussion: Codable {
     var reply = reply
     var files = files
     if let anchor = question.followUpTo {
-      guard let original = lines.first(where: { $0.id == anchor }),
+      guard let original = lines.last(where: { $0.id == anchor }),
         original.speaker == question.target.rawValue, original.questionID == question.line.id,
         original.followUpTo == nil else { return }
       let previous = [original] + lines.filter { $0.followUpTo == anchor }
@@ -378,14 +378,20 @@ struct Discussion: Codable {
       guard !reply.isEmpty || !files.isEmpty else { return }
     }
     confirm(question)
-    for index in lines.indices
-    where lines[index].speaker == question.target.peer.rawValue
-      && question.shared.contains(lines[index].id)
-    {
-      lines[index].sentWith = question.line.id
+    if !question.shared.isEmpty {
+      let peerName = question.target.peer.rawValue
+      var remaining = question.shared.count
+      for index in lines.indices.reversed() {
+        if lines[index].speaker == peerName && question.shared.contains(lines[index].id) {
+          lines[index].sentWith = question.line.id
+        }
+        if question.shared.contains(lines[index].id) {
+          remaining -= 1
+          if remaining == 0 { break }
+        }
+      }
     }
-    let late =
-      lines.last(where: { $0.speaker == "我" && $0.regarding == nil })?.id != question.line.id
+    let late = lastQuestion()?.id != question.line.id
     var answer = DiscussionLine(
       question.target.rawValue, reply, regarding: late ? question.line.text : nil,
       parallelID: question.parallel ? question.line.id : nil, setting: setting)
@@ -487,11 +493,8 @@ struct MentionQuery: Equatable {
   let range: NSRange
   let options: [Participant]
   var index = 0
-  init?(_ text: String, caret: Int? = nil) {
-    let end = caret ?? text.utf16.count
-    guard let prefixRange = Range(NSRange(location: 0, length: end), in: text) else { return nil }
-    let prefix = text[prefixRange]
-    guard let start = prefix.suffix(7).lastIndex(where: { $0 == "@" || $0 == "＠" }) else {
+  init?(_ text: String) {
+    guard let start = text.suffix(7).lastIndex(where: { $0 == "@" || $0 == "＠" }) else {
       return nil
     }
     if start != text.startIndex {
@@ -500,11 +503,11 @@ struct MentionQuery: Equatable {
         return nil
       }
     }
-    let typed = prefix[start...].dropFirst().lowercased()
+    let typed = text[start...].dropFirst().lowercased()
     let matches = Participant.allCases.filter { $0.rawValue.lowercased().hasPrefix(typed) }
     guard !matches.isEmpty else { return nil }
     options = matches
-    range = NSRange(start..<prefix.endIndex, in: text)
+    range = NSRange(start..<text.endIndex, in: text)
   }
 }
 
@@ -516,8 +519,15 @@ struct MentionQuery: Equatable {
   var input = "" {
     didSet {
       if oldValue != input {
-        parsed = parse(input)
-        updateMention()
+        let next = Discussion.stripMentions(input)
+        parsed = next
+        if explicitRecipients != next.recipients { explicitRecipients = next.recipients }
+        let nextHasBody = !next.body.isEmpty
+        if hasDraftBody != nextHasBody { hasDraftBody = nextHasBody }
+        let nextIncomplete = next.body.first == "@" || next.body.first == "＠"
+        if incompleteAddress != nextIncomplete { incompleteAddress = nextIncomplete }
+        let nextSuggestion = MentionQuery(input)
+        if suggestion != nextSuggestion { suggestion = nextSuggestion }
       }
     }
   }
@@ -527,8 +537,39 @@ struct MentionQuery: Equatable {
   var composing = false
   var searchJump: UUID?
   var searchMatch: UUID?
+  var selectedReply = [UUID: Participant]()
+  var unseenReplies = [UUID: Set<Participant>]()
   @ObservationIgnored var readingPosition: ReadingPosition?
   var focusDraft = false
+
+  func activeReply(in group: ResponseGroup) -> Participant? {
+    guard case .replies(let questionID) = group.id else { return nil }
+    let active = group.models
+    guard !active.isEmpty else { return nil }
+    if active.count == 1 { return active[0] }
+    if let chosen = selectedReply[questionID], active.contains(chosen) { return chosen }
+    return active.contains(.gpt) ? .gpt : active[0]
+  }
+
+  func selectReply(_ model: Participant, for questionID: UUID) {
+    if selectedReply[questionID] != model { selectedReply[questionID] = model }
+    clearUnseenReply(model, for: questionID)
+  }
+
+  func markUnseenReply(_ model: Participant, for questionID: UUID) {
+    let shown = selectedReply[questionID] ?? .gpt
+    guard shown != model else { return }
+    unseenReplies[questionID, default: []].insert(model)
+  }
+
+  func clearUnseenReply(_ model: Participant, for questionID: UUID) {
+    guard var set = unseenReplies[questionID], set.remove(model) != nil else { return }
+    unseenReplies[questionID] = set.isEmpty ? nil : set
+  }
+
+  func hasUnseenReply(_ model: Participant, for questionID: UUID) -> Bool {
+    unseenReplies[questionID]?.contains(model) == true
+  }
 
   var draftQuotes = [ReplyQuote]()
 
@@ -569,15 +610,18 @@ struct MentionQuery: Equatable {
     groups.save(self)
   }
 
-  // Only explicit leading mentions count. A model name in a quotation is not a recipient.
-  private var parsed: (recipients: Set<Participant>, body: String) = ([], "")
-  private func parse(_ text: String) -> (recipients: Set<Participant>, body: String) {
-    Discussion.stripMentions(text)
+  deinit {
+    followUpTimer?.invalidate()
   }
-  var explicitRecipients: Set<Participant> { parsed.recipients }
+
+  // Only explicit leading mentions count. A model name in a quotation is not a recipient.
+  @ObservationIgnored private var parsed: (recipients: Set<Participant>, body: String) = ([], "")
+  private(set) var explicitRecipients: Set<Participant> = []
+  private var hasDraftBody = false
+  private(set) var incompleteAddress = false
   var recipients: Set<Participant> {
     let explicit = explicitRecipients
-    return explicit.isEmpty && (!parsed.body.isEmpty || !attachments.isEmpty || !draftQuotes.isEmpty) ? Set(Participant.allCases) : explicit
+    return explicit.isEmpty && (hasDraftBody || !attachments.isEmpty || !draftQuotes.isEmpty) ? Set(Participant.allCases) : explicit
   }
   // Set an explicit single @mention (or nil for all) while preserving the rest of the draft.
   func setRecipient(_ target: Participant?) {
@@ -589,48 +633,24 @@ struct MentionQuery: Equatable {
       }
     }
     suggestion = nil
-    var remaining = draft[...]
-    while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
-    while remaining.first == "@" || remaining.first == "＠" {
-      guard
-        let name = Participant.allCases.first(where: { candidate in
-          let n = candidate.rawValue.count + 1
-          let following = remaining.dropFirst(n).first
-          return remaining.prefix(n).dropFirst().lowercased() == candidate.rawValue.lowercased()
-            && following.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } != true
-        })
-      else { break }
-      remaining = remaining.dropFirst(name.rawValue.count + 1)
-      while let first = remaining.first, first.isWhitespace { remaining.removeFirst() }
-    }
-    let body = String(remaining)
-    if let target {
-      let updated = "@" + target.rawValue + " " + body
-      if input != updated { input = updated }
-    } else if input != body {
-      input = body
-    }
+    let body = Discussion.stripMentions(draft, trimTrailing: false).body
+    let updated = target.map { "@" + $0.rawValue + " " + body } ?? body
+    if input != updated { input = updated }
     focusDraft = true
-  }
-  var incompleteAddress: Bool { parsed.body.first == "@" || parsed.body.first == "＠" }
-  func updateMention(caret: Int? = nil) {
-    let value = MentionQuery(input, caret: caret)
-    if suggestion != value { suggestion = value }
   }
   func complete(_ model: Participant) {
     guard let query = suggestion, let range = Range(query.range, in: input) else { return }
     var body = input
     body.removeSubrange(range)
-    let stripped = parse(body)
+    let stripped = Discussion.stripMentions(body)
     if query.range.location + query.range.length == input.utf16.count && body.last == " "
       && !stripped.body.isEmpty
     {
       body.removeLast()
     }
-    suggestion = nil
     let prefix = stripped.recipients.contains(model) ? "" : "@" + model.rawValue + " "
     var result = prefix + body
-    if parse(result).body.isEmpty && !result.hasSuffix(" ") { result += " " }
+    if Discussion.stripMentions(result).body.isEmpty && !result.hasSuffix(" ") { result += " " }
     input = result
     suggestion = nil
   }
@@ -672,8 +692,19 @@ struct MentionQuery: Equatable {
     let to = recipients
     return loadingFiles == 0 && !awaitingReceipt && suggestion == nil && !incompleteAddress && !to.isEmpty
       && to.allSatisfy { pending[$0] == nil }
-      && (!draftQuotes.isEmpty || !attachments.isEmpty || !parsed.body.isEmpty)
+      && (!draftQuotes.isEmpty || !attachments.isEmpty || hasDraftBody)
   }
+  static func interruptedNotice(_ targets: [Participant]) -> String {
+    targets.isEmpty
+      ? ""
+      : "上次未收到 " + targets.map(\.rawValue).joined(separator: " 和 ") + " 的完整回复，未自动重发。"
+  }
+
+  private func clearInterrupted() {
+    interruptedTargets.removeAll()
+    interruptedQuestions.removeAll()
+  }
+
   func send() {
     guard canSend else { return }
     let to = recipients
@@ -689,9 +720,11 @@ struct MentionQuery: Equatable {
     archived = false
     input = ""
     notice = ""
-    interruptedTargets.removeAll()
-    interruptedQuestions.removeAll()
+    clearInterrupted()
     groups.clearUnread(id)
+    if batch.count == 2, let questionID = batch.first?.line.id {
+      selectedReply[questionID] = .gpt
+    }
     for q in batch {
       pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
     }
@@ -700,8 +733,7 @@ struct MentionQuery: Equatable {
   }
 
   func dismissInterrupted() {
-    interruptedTargets.removeAll()
-    interruptedQuestions.removeAll()
+    clearInterrupted()
     notice = ""
     groups.save(self)
   }
@@ -710,15 +742,11 @@ struct MentionQuery: Equatable {
     let desired = (requested ?? interruptedTargets).filter { interruptedTargets.contains($0) }
     let candidates = desired.filter { pending[$0] == nil }
     guard !candidates.isEmpty else {
-      if desired.isEmpty && requested == nil {
-        interruptedTargets.removeAll()
-        interruptedQuestions.removeAll()
-      }
+      if desired.isEmpty && requested == nil { clearInterrupted() }
       return
     }
     guard let line = discussion.lastQuestion() else {
-      interruptedTargets.removeAll()
-      interruptedQuestions.removeAll()
+      clearInterrupted()
       return
     }
     do { try Draft.validateFiles(line.files ?? []) }
@@ -739,11 +767,10 @@ struct MentionQuery: Equatable {
     for q in batch {
       interruptedTargets.removeAll { $0 == q.target }
       interruptedQuestions.removeValue(forKey: q.target)
+      clearUnseenReply(q.target, for: q.line.id)
       pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
     }
-    notice = interruptedTargets.isEmpty
-      ? ""
-      : "上次未收到 " + interruptedTargets.map(\.rawValue).joined(separator: " 和 ") + " 的完整回复，未自动重发。"
+    notice = Self.interruptedNotice(interruptedTargets)
     groups.save(self)
     for q in batch { startJob(q, independent) }
   }
@@ -765,29 +792,41 @@ struct MentionQuery: Equatable {
     groups.save(self)
   }
 
-  func received(_ q: Question, session: String? = nil, setting: String? = nil) {
+  func received(_ q: Question, session: String? = nil) {
     if let session { sessions[q.target] = session }
-    if let setting { pending[q.target]?.setting = setting }
     pending[q.target]?.received = true
     if pending[q.target]?.phase == .sending { pending[q.target]?.phase = .waiting }
     discussion.confirm(q)
     groups.save(self)
   }
-  func finish(_ q: Question, reply: String, setting: String? = nil, context: ContextSample? = nil, files: [URL] = []) {
+  func finish(_ q: Question, reply: String, context: ContextSample? = nil, files: [URL] = []) {
     let report = pending[q.target].map { RunReport(seconds: $0.elapsed, context: context) }
     let count = discussion.lines.count
-    discussion.accept(q, reply: reply, setting: setting ?? pending[q.target]?.setting, report: report, files: files)
+    discussion.accept(q, reply: reply, setting: pending[q.target]?.setting, report: report, files: files)
     let added = discussion.lines.count > count
     if q.followUpTo != nil {
       if added { lastActivity = Date() }
       else { notice = "\(q.target.rawValue) 已检查，暂无新进展。" }
     }
     pending[q.target] = nil
+    if q.followUpTo == nil || added {
+      let peer = q.target.peer
+      let hasPeer = pending[peer]?.question.line.id == q.line.id
+        || discussion.lines.reversed().contains { $0.questionID == q.line.id && $0.speaker == peer.rawValue }
+      if hasPeer { markUnseenReply(q.target, for: q.line.id) }
+    }
     groups.save(self)
     // Only mark unread once every running reply in this room has finished.
     if pending.values.allSatisfy({ $0.paused != nil }), q.followUpTo == nil || added {
       groups.markUnread(self)
     }
+  }
+  func setCompactionLimit(_ limit: Int, for lineID: UUID) {
+    guard let index = discussion.lines.lastIndex(where: { $0.id == lineID }),
+      discussion.lines[index].report?.context?.compactionLimit == nil
+    else { return }
+    discussion.lines[index].report?.context?.compactionLimit = limit
+    groups.save(self)
   }
   func pause(_ target: Participant, _ message: String) {
     pending[target]?.choice = nil
@@ -799,6 +838,7 @@ struct MentionQuery: Equatable {
 
   func skip(_ target: Participant) {
     guard let q = pending.removeValue(forKey: target)?.question else { return }
+    clearUnseenReply(target, for: q.line.id)
     defer { groups.save(self) }
     if discussion.unconfirmed.contains(q.line.id) {
       guard !pending.values.contains(where: { $0.question.line.id == q.line.id }) else { return }

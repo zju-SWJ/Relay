@@ -87,16 +87,16 @@ struct ReplyMarkdown {
   static func cached(_ input: String) -> [Part] {
     let key = input as NSString
     if let hit = cache.object(forKey: key) { return hit.parts }
-    let parts = ReplyMarkdown(input).parts
+    let parts = ReplyMarkdown(input, cacheParsed: true).parts
     cache.setObject(CacheBox(parts), forKey: key)
     return parts
   }
 
-  init(_ input: String) {
+  init(_ input: String, cacheParsed: Bool = false) {
     var parts = [Part]()
     let source = input as NSString
     var equations = [Unicode.Scalar: String]()
-    var protected = [(Unicode.Scalar, String)]()
+    var protected = [Unicode.Scalar: String]()
     var next = 0xF0000
     let used = Set(input.unicodeScalars.filter { $0.value >= next })
     let adjustBold = input.contains("**") && !input.contains("\u{200A}")
@@ -135,12 +135,12 @@ struct ReplyMarkdown {
     var start = 0
     var result = ""
     func flush() {
-      guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      defer {
         equations = [:]
-        protected = []
+        protected = [:]
         result = ""
-        return
       }
+      guard result.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return }
       // Run strong-span normalization across the full block with inline code/math
       // replaced by single-scalar placeholders so `**foo `code`**` never corrupts.
       var processed = adjustBold
@@ -149,13 +149,25 @@ struct ReplyMarkdown {
           withTemplate: "\u{200A}**$1**\u{200A}")
         : result
       processed = padEmptyTableCells(processed)
-      for (key, raw) in protected {
-        processed = processed.replacingOccurrences(of: String(key), with: raw)
+      if !protected.isEmpty {
+        var restored = String()
+        restored.reserveCapacity(processed.utf8.count + protected.values.reduce(0) { $0 + $1.utf8.count })
+        var chunkStart = processed.unicodeScalars.startIndex
+        for idx in processed.unicodeScalars.indices {
+          let scalar = processed.unicodeScalars[idx]
+          guard let raw = protected[scalar] else { continue }
+          if chunkStart < idx {
+            restored.append(contentsOf: processed[chunkStart..<idx])
+          }
+          restored.append(raw)
+          chunkStart = processed.unicodeScalars.index(after: idx)
+        }
+        if chunkStart < processed.unicodeScalars.endIndex {
+          restored.append(contentsOf: processed[chunkStart...])
+        }
+        processed = restored
       }
-      parts.append(.markdown(processed, Inline(equations: equations, adjustBold: adjustBold)))
-      equations = [:]
-      protected = []
-      result = ""
+      parts.append(.markdown(processed, Inline(equations: equations, adjustBold: adjustBold, cacheParsed: cacheParsed)))
     }
     for match in Self.tokens.matches(in: input, range: NSRange(location: 0, length: source.length)) {
       result += source.substring(with: NSRange(location: start, length: match.range.location - start))
@@ -163,7 +175,7 @@ struct ReplyMarkdown {
       start = NSMaxRange(match.range)
       if match.range(at: 4).location == NSNotFound {
         if let key = nextScalar() {
-          protected.append((key, raw))
+          protected[key] = raw
           result.unicodeScalars.append(key)
         } else {
           result += raw
@@ -186,56 +198,75 @@ struct ReplyMarkdown {
   }
 
   struct Inline: MarkupParser {
+    private final class ParsedCache: @unchecked Sendable {
+      var input: String?
+      var value: AttributedString?
+      nonisolated init() {}
+    }
     let equations: [Unicode.Scalar: String]
     let adjustBold: Bool
+    private let parsedCache: ParsedCache?
+
+    nonisolated init(equations: [Unicode.Scalar: String], adjustBold: Bool, cacheParsed: Bool = false) {
+      self.equations = equations
+      self.adjustBold = adjustBold
+      self.parsedCache = cacheParsed ? ParsedCache() : nil
+    }
 
     func attributedString(for input: String) -> AttributedString {
+      if let box = parsedCache, box.input == input, let cached = box.value {
+        return cached
+      }
       let parser = AttributedStringMarkdownParser.markdown()
       var parsed = (try? parser.attributedString(for: input)) ?? AttributedString(input)
       // Relay previews local attachments separately. Do not load remote images.
       parsed.imageURL = nil
       let stripZWSP = input.contains("\u{200B}")
-      guard adjustBold || stripZWSP || !equations.isEmpty else { return parsed }
-      // Keep the source indices valid while replacing attachments.
-      var output = AttributedString()
-      var start = parsed.startIndex
-      for i in parsed.unicodeScalars.indices {
-        let scalar = parsed.unicodeScalars[i]
-        guard equations[scalar] != nil || (adjustBold && scalar == "\u{200A}")
-          || (stripZWSP && scalar == "\u{200B}")
-        else { continue }
-        let nextIdx = parsed.unicodeScalars.index(after: i)
-        if scalar == "\u{200B}" {
-          let attrs = parsed[i..<nextIdx].runs.first!.attributes
-          let isCode = attrs.inlinePresentationIntent?.contains(.code) == true ||
+      let result: AttributedString
+      if !adjustBold && !stripZWSP && equations.isEmpty {
+        result = parsed
+      } else {
+        func isCode(_ attrs: AttributeContainer) -> Bool {
+          attrs.inlinePresentationIntent?.contains(.code) == true ||
             attrs.presentationIntent?.components.contains {
               if case .codeBlock = $0.kind { return true }
               return false
             } == true
-          guard isCode else { continue }
+        }
+        // Keep the source indices valid while replacing attachments.
+        var output = AttributedString()
+        var start = parsed.startIndex
+        for i in parsed.unicodeScalars.indices {
+          let scalar = parsed.unicodeScalars[i]
+          guard equations[scalar] != nil || (adjustBold && scalar == "\u{200A}")
+            || (stripZWSP && scalar == "\u{200B}")
+          else { continue }
+          let nextIdx = parsed.unicodeScalars.index(after: i)
+          if scalar == "\u{200B}" {
+            guard isCode(parsed[i..<nextIdx].runs.first!.attributes) else { continue }
+            output.append(AttributedString(parsed[start..<i]))
+            start = nextIdx
+            continue
+          }
           output.append(AttributedString(parsed[start..<i]))
           start = nextIdx
-          continue
+          guard let item = equations[scalar] else { continue }
+          var attributes = parsed[i..<start].runs.first!.attributes
+          if !isCode(attributes), let math = Equation(item) {
+            attributes.textual.attachment = AnyAttachment(math)
+            output.append(AttributedString("\u{FFFC}", attributes: attributes))
+          } else {
+            output.append(AttributedString(item, attributes: attributes))
+          }
         }
-        output.append(AttributedString(parsed[start..<i]))
-        start = nextIdx
-        guard let item = equations[scalar] else { continue }
-        let range = i..<start
-        var attributes = parsed[range].runs.first!.attributes
-        let isCode = attributes.inlinePresentationIntent?.contains(.code) == true ||
-          attributes.presentationIntent?.components.contains {
-            if case .codeBlock = $0.kind { return true }
-            return false
-          } == true
-        if !isCode, let math = Equation(item) {
-          attributes.textual.attachment = AnyAttachment(math)
-          output.append(AttributedString("\u{FFFC}", attributes: attributes))
-        } else {
-          output.append(AttributedString(item, attributes: attributes))
-        }
+        output.append(AttributedString(parsed[start...]))
+        result = output
       }
-      output.append(AttributedString(parsed[start...]))
-      return output
+      if let box = parsedCache {
+        box.input = input
+        box.value = result
+      }
+      return result
     }
   }
 }
@@ -302,10 +333,10 @@ private struct ReplyTableLayout: Layout {
 
 private struct ReplyTable: StructuredText.TableStyle {
   @State private var width: CGFloat?
-  @State private var contentSize: CGSize?
+  @State private var contentWidth: CGFloat?
 
   private var overflows: Bool {
-    guard let width, let contentWidth = contentSize?.width else { return false }
+    guard let width, let contentWidth else { return false }
     return contentWidth > width + 1
   }
 
@@ -325,12 +356,9 @@ private struct ReplyTable: StructuredText.TableStyle {
         .fixedSize(horizontal: false, vertical: true)
     }
     .fixedSize(horizontal: false, vertical: true)
-    .onGeometryChange(for: CGSize.self, of: \.size) { _, new in
-      guard new.height > 0 else { return }
-      if contentSize == nil || abs((contentSize?.height ?? 0) - new.height) > 0.5
-        || abs((contentSize?.width ?? 0) - new.width) > 0.5
-      {
-        contentSize = new
+    .onGeometryChange(for: CGFloat.self, of: \.size.width) { _, newWidth in
+      if contentWidth == nil || abs((contentWidth ?? 0) - newWidth) > 0.5 {
+        contentWidth = newWidth
       }
     }
   }
@@ -370,20 +398,27 @@ struct ReplySource: NSViewRepresentable {
   let id: UUID
 
   final class Marker: NSView {
+    static let registry = NSHashTable<Marker>.weakObjects()
     var sourceID: UUID?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window != nil { Marker.registry.add(self) }
+      else { Marker.registry.remove(self) }
+    }
+    deinit { Marker.registry.remove(self) }
   }
 
   func makeNSView(context: Context) -> Marker { Marker() }
   func updateNSView(_ view: Marker, context: Context) { view.sourceID = id }
 
   static func find(in root: NSView, at location: NSPoint) -> UUID? {
-    if let marker = root as? Marker,
-      marker.bounds.contains(marker.convert(location, from: nil)), !marker.isHiddenOrHasHiddenAncestor {
+    for marker in Marker.registry.allObjects {
+      guard marker.isDescendant(of: root),
+        !marker.isHiddenOrHasHiddenAncestor,
+        marker.bounds.contains(marker.convert(location, from: nil))
+      else { continue }
       return marker.sourceID
-    }
-    for view in root.subviews {
-      if let id = find(in: view, at: location) { return id }
     }
     return nil
   }
@@ -434,15 +469,61 @@ enum StreamingMarkdown {
     return rest.first == " " || rest.first == "\t"
   }
 
+  static func hasTable(_ text: String) -> Bool {
+    text.contains("|") && text.contains("---")
+  }
+
+  // Incremental splitter keeps committed blocks across 10 Hz streaming ticks,
+  // scanning only the uncommitted suffix instead of O(L²) rescanning from index 0.
+  final class Incremental {
+    private var source = ""
+    private var committedUTF8 = 0
+    private var committed: [String] = []
+
+    func split(_ input: String) -> Parts {
+      var nextInput = input
+      let reusablePrefix: Bool
+      if committedUTF8 == 0 {
+        reusablePrefix = true
+      } else {
+        reusablePrefix = source.withUTF8 { old in
+          nextInput.withUTF8 { new in
+            old.count >= committedUTF8 && new.count >= committedUTF8
+              && memcmp(old.baseAddress!, new.baseAddress!, committedUTF8) == 0
+          }
+        }
+      }
+      if !reusablePrefix {
+        committedUTF8 = 0
+        committed.removeAll(keepingCapacity: true)
+      }
+      let startIdx = input.utf8.index(input.utf8.startIndex, offsetBy: committedUTF8)
+      let suffix = String(input[startIdx...])
+      let (parts, consumed) = StreamingMarkdown.splitWithCursor(suffix)
+      if consumed > 0 {
+        committed.append(contentsOf: parts.stable)
+        committedUTF8 += consumed
+      }
+      source = input
+      return Parts(stable: committed, tail: parts.tail, openFence: parts.openFence)
+    }
+  }
+
   // Commit completed Markdown/math/code blocks as soon as their delimiter closes so
   // streaming previews render formulas and rich text live without re-parsing earlier blocks.
   static func split(_ input: String) -> Parts {
+    splitWithCursor(input).0
+  }
+
+  private static func splitWithCursor(_ input: String) -> (Parts, Int) {
     var stable = [String]()
     var current = [Substring]()
     var fence: (char: Character, count: Int)? = nil
     var mathFence: String? = nil
+    var lastCommittedIndex = input.startIndex
 
-    func flushStable() {
+    func flushStable(upTo cursor: String.Index) {
+      lastCommittedIndex = cursor
       guard !current.isEmpty else { return }
       let text = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
       if !text.isEmpty { stable.append(text) }
@@ -458,6 +539,7 @@ enum StreamingMarkdown {
 
     var index = input.startIndex
     while index < input.endIndex {
+      let lineStart = index
       let newline = input[index...].firstIndex(where: \.isNewline)
       let hasNewline = newline != nil
       let line = input[index..<(newline ?? input.endIndex)]
@@ -472,7 +554,7 @@ enum StreamingMarkdown {
           trimmed.dropFirst(close.1).allSatisfy({ $0 == " " || $0 == "\t" })
         {
           fence = nil
-          flushStable()
+          flushStable(upTo: index)
         }
         continue
       }
@@ -480,53 +562,63 @@ enum StreamingMarkdown {
         current.append(line)
         if stripped.contains(closeToken) {
           mathFence = nil
-          flushStable()
+          flushStable(upTo: index)
         }
         continue
       }
       if stripped.isEmpty {
-        flushStable()
+        flushStable(upTo: index)
         continue
       }
       if let open = fencePrefix(trimmed, opening: true) {
-        flushStable()
+        flushStable(upTo: lineStart)
         fence = open
         current.append(line)
         continue
       }
-      if stripped == "$$" || (stripped.hasPrefix("$$") && !stripped.dropFirst(2).contains("$$")) {
-        flushStable()
-        mathFence = "$$"
-        current.append(line)
-        continue
-      }
-      if stripped == "\\[" || (stripped.hasPrefix("\\[") && !stripped.contains("\\]")) {
-        flushStable()
-        mathFence = "\\]"
+      let openMath: String? =
+        (stripped.hasPrefix("$$") && !stripped.dropFirst(2).contains("$$")) ? "$$"
+        : (stripped.hasPrefix("\\[") && !stripped.contains("\\]")) ? "\\]" : nil
+      if let openMath {
+        flushStable(upTo: lineStart)
+        mathFence = openMath
         current.append(line)
         continue
       }
       if (stripped.hasPrefix("$$") && stripped.hasSuffix("$$") && stripped.count > 4)
         || (stripped.hasPrefix("\\[") && stripped.hasSuffix("\\]") && stripped.count > 4)
       {
-        flushStable()
+        flushStable(upTo: lineStart)
         if hasNewline {
           stable.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+          lastCommittedIndex = index
         } else {
           current.append(line)
         }
         continue
       }
       if isHeading(trimmed) {
-        flushStable()
+        flushStable(upTo: lineStart)
         current.append(line)
-        if hasNewline { flushStable() }
+        if hasNewline { flushStable(upTo: index) }
         continue
       }
       current.append(line)
     }
     let tail = current.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    return Parts(stable: stable, tail: tail, openFence: fence != nil || mathFence != nil)
+    let consumed = input.utf8.distance(from: input.utf8.startIndex, to: lastCommittedIndex)
+    return (Parts(stable: stable, tail: tail, openFence: fence != nil || mathFence != nil), consumed)
+  }
+}
+
+private struct ReplyTextSelection: ViewModifier {
+  let enabled: Bool
+  func body(content: Content) -> some View {
+    if enabled {
+      content.textual.textSelection(.enabled)
+    } else {
+      content.textual.textSelection(.disabled)
+    }
   }
 }
 
@@ -548,6 +640,8 @@ struct ResponseBody: View, Equatable {
             } else {
               StructuredText(markup, parser: parser).id(parser.equations)
             }
+          } else if let sourceID {
+            StructuredText(markup, parser: parser).modifier(SelectionSync()).id(sourceID)
           } else {
             StructuredText(markup, parser: parser).modifier(SelectionSync()).id(text)
           }
@@ -565,7 +659,7 @@ struct ResponseBody: View, Equatable {
       .textual.codeBlockStyle(ReplyCodeBlock())
       .textual.tableCellStyle(ReplyCell())
       .textual.tableStyle(ReplyTable())
-      .textual.textSelection(.enabled)
+      .modifier(ReplyTextSelection(enabled: !streaming))
       .frame(maxWidth: .infinity, alignment: .leading)
       .background { if let sourceID { ReplySource(id: sourceID) } }
       .contextMenu {

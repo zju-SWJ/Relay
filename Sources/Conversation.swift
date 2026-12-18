@@ -3,6 +3,21 @@ import UniformTypeIdentifiers
 import SwiftUI
 
 private let conversationInset: CGFloat = 40
+private let replySurfaceOutset: CGFloat = 16
+private let cardOuterInset: CGFloat = conversationInset - replySurfaceOutset
+private let paper = Color(nsColor: .textBackgroundColor)
+
+private extension Participant {
+  var accentColor: Color { self == .gpt ? .blue : .purple }
+}
+
+private extension View {
+  func floatingCapsule() -> some View {
+    background(.regularMaterial, in: Capsule())
+      .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+      .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+  }
+}
 
 func questionWidth(in viewport: CGFloat) -> CGFloat {
   let available = max(0, viewport - 2 * conversationInset)
@@ -22,26 +37,13 @@ enum DraftQuoteLayout {
   }
 }
 
-private extension View {
-  func conversationWidth() -> some View {
-    frame(maxWidth: .infinity).padding(.horizontal, conversationInset)
-  }
-}
-
 // Match controls outside the scrollable content to the transcript's usable width.
 private struct TranscriptScrollerInset: ViewModifier {
-  var coversTranscript = false
   @State private var style = NSScroller.preferredScrollerStyle
 
   func body(content: Content) -> some View {
     let width = NSScroller.scrollerWidth(for: .regular, scrollerStyle: style)
     content
-      .background {
-        if coversTranscript {
-          // Leave room for the transient thumb even when the system hides the track.
-          Color(nsColor: .textBackgroundColor).padding(.trailing, style == .overlay ? width : 0)
-        }
-      }
       .padding(.trailing, style == .legacy ? width : 0)
       .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
         style = NSScroller.preferredScrollerStyle
@@ -82,6 +84,33 @@ private struct ReceiptButton: View {
   let supplement: Bool
   let room: Room
   @State private var showing = false
+
+  private struct IconKey: Hashable {
+    let target: Participant
+    let delivered: Bool
+  }
+
+  private static let icons: [IconKey: NSImage] = {
+    var map = [IconKey: NSImage]()
+    let size = NSSize(width: 16, height: 17)
+    for target in Participant.allCases {
+      for delivered in [false, true] {
+        let img = NSImage(size: size, flipped: true) { rect in
+          guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+          cg.translateBy(x: rect.width / 2, y: rect.height / 2)
+          let scale = rect.height / 48
+          cg.scaleBy(x: scale, y: scale)
+          let tint: CGColor? = delivered ? nil : NSColor.black.cgColor
+          RelayMark.draw(in: cg, side: target == .gpt ? .left : .right, tint: tint)
+          return true
+        }
+        img.isTemplate = !delivered
+        map[IconKey(target: target, delivered: delivered)] = img
+      }
+    }
+    return map
+  }()
+
   private var name: String { receipt.target.rawValue }
   private var title: String {
     let subject = supplement ? "最新补充" : "这条回答"
@@ -92,17 +121,15 @@ private struct ReceiptButton: View {
     return "下次问 \(name) 时会附上\(subject)"
   }
   var body: some View {
+    let icon = Self.icons[IconKey(target: receipt.target, delivered: receipt.delivered)]
     Button {
       showing.toggle()
     } label: {
-      Canvas { context, size in
-        let gray = Color.secondary.opacity(0.65).resolve(in: context.environment).cgColor
-        context.withCGContext { cg in
-          cg.translateBy(x: size.width / 2, y: size.height / 2)
-          let scale = size.height / 48
-          cg.scaleBy(x: scale, y: scale)
-          RelayMark.draw(in: cg, progress: 0, tint: receipt.delivered ? nil : gray,
-            single: receipt.target == .gpt ? .left : .right)
+      Group {
+        if let icon {
+          Image(nsImage: icon)
+            .renderingMode(receipt.delivered ? .original : .template)
+            .foregroundStyle(Color.secondary.opacity(0.65))
         }
       }.frame(width: 16, height: 17)
         .frame(width: 38, height: 26, alignment: .trailing).padding(.trailing, 3)
@@ -131,54 +158,195 @@ private let composerButtonSize: CGFloat = 34
 private let composerHeaderHeight: CGFloat = 36
 
 private struct ComposerButtonStyle: ButtonStyle {
-  var size: CGFloat = composerButtonSize
   @State private var hovering = false
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .frame(width: size, height: size)
+      .frame(width: composerButtonSize, height: composerButtonSize)
       .background(Color.primary.opacity(configuration.isPressed ? 0.10 : (hovering ? 0.055 : 0)), in: Circle())
       .contentShape(Circle())
       .onHover { hovering = $0 }
   }
 }
 
-struct ReplyHeader<Trailing: View>: View {
+private struct ReplyMeta: View {
+  let setting: String?
+  let regarding: String?
+  var body: some View {
+    if let setting {
+      Text(setting).font(.system(size: 13)).foregroundStyle(.secondary)
+        .lineLimit(1).help("本轮读取到的模型配置 · " + setting)
+    }
+    if let regarding {
+      Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(.secondary)
+      Text(regarding).lineLimit(1).font(.callout).foregroundStyle(.secondary).help(regarding)
+    }
+    Spacer(minLength: 0)
+  }
+}
+
+struct ReplyHeader: View {
   let model: Participant
   let setting: String?
-  var regarding: String?
-  @ViewBuilder let trailing: Trailing
-
-  init(
-    model: Participant, setting: String?, regarding: String? = nil,
-    @ViewBuilder trailing: () -> Trailing
-  ) {
-    self.model = model
-    self.setting = setting
-    self.regarding = regarding
-    self.trailing = trailing()
-  }
+  var regarding: String? = nil
 
   var body: some View {
     HStack(spacing: 9) {
       Face(model: model)
       Text(model.rawValue).font(.system(size: 15, weight: .semibold))
-      if let setting {
-        Text(setting).font(.system(size: 13)).foregroundStyle(.secondary)
-          .lineLimit(1).help("本轮读取到的模型配置 · " + setting)
-      }
-      if let regarding {
-        Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(.secondary)
-        Text(regarding).lineLimit(1).font(.callout).foregroundStyle(.secondary).help(regarding)
-      }
-      Spacer(minLength: 0)
-      trailing
+      ReplyMeta(setting: setting, regarding: regarding)
     }
   }
 }
 
-extension ReplyHeader where Trailing == EmptyView {
-  init(model: Participant, setting: String?, regarding: String? = nil) {
-    self.init(model: model, setting: setting, regarding: regarding) { EmptyView() }
+private struct SegmentBoundsKey<ID: Hashable>: PreferenceKey {
+  static var defaultValue: [ID: Anchor<CGRect>] { [:] }
+  static func reduce(value: inout [ID: Anchor<CGRect>], nextValue: () -> [ID: Anchor<CGRect>]) {
+    value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+  }
+}
+
+private extension View {
+  func slidingSegment<ID: Hashable>(_ id: ID) -> some View {
+    anchorPreference(key: SegmentBoundsKey<ID>.self, value: .bounds) { [id: $0] }
+  }
+}
+
+private struct SlidingCapsuleTrack<ID: Hashable, Content: View>: View {
+  let selection: ID
+  var padding: CGFloat = 3
+  var height: CGFloat? = nil
+  var floating = false
+  var trackFill: Color = Color.primary.opacity(0.055)
+  var trackBorder: Color = Color.primary.opacity(0.08)
+  var thumbTint: Color? = nil
+  var thumbBorder: Color = Color.primary.opacity(0.08)
+  var thumbBorderWidth: CGFloat = 1
+  @ViewBuilder let content: () -> Content
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion: Animation? {
+    reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+  }
+
+  var body: some View {
+    HStack(spacing: 2) {
+      content()
+    }
+    .padding(padding)
+    .frame(height: height)
+    .backgroundPreferenceValue(SegmentBoundsKey<ID>.self) { anchors in
+      GeometryReader { proxy in
+        if let anchor = anchors[selection] {
+          let rect = proxy[anchor]
+          Capsule()
+            .fill(paper)
+            .overlay {
+              Capsule().fill((thumbTint ?? .clear).opacity(thumbTint == nil ? 0 : 0.10))
+            }
+            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+            .overlay {
+              Capsule().strokeBorder(thumbBorder, lineWidth: thumbBorderWidth)
+            }
+            .frame(width: rect.width, height: rect.height)
+            .position(x: rect.midX, y: rect.midY)
+            .animation(motion, value: selection)
+            .allowsHitTesting(false)
+        }
+      }
+    }
+    .background(trackFill, in: Capsule())
+    .background {
+      if floating {
+        Capsule().fill(.regularMaterial)
+          .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
+      }
+    }
+    .overlay(Capsule().strokeBorder(trackBorder))
+    .animation(motion, value: selection)
+  }
+}
+
+private struct DualReplyHeader: View {
+  let room: Room
+  let group: ResponseGroup
+  let questionID: UUID
+  let selected: Participant
+  let onSelect: (Participant) -> Void
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private enum PeerStatus: String {
+    case choice = "等你选择"
+    case paused = "已暂停"
+    case running = "正在回复"
+    case unseen = "有新回复"
+    case none = ""
+  }
+
+  private func status(for candidate: Participant) -> PeerStatus {
+    guard candidate != selected else { return .none }
+    if let slot = group.waiting[candidate] {
+      if slot.choice != nil { return .choice }
+      if slot.paused != nil { return .paused }
+      return .running
+    }
+    return room.hasUnseenReply(candidate, for: questionID) ? .unseen : .none
+  }
+
+  private func segment(_ candidate: Participant) -> some View {
+    let active = candidate == selected
+    let state = status(for: candidate)
+    let label = state.rawValue
+    let tip = active
+      ? candidate.rawValue
+      : (label.isEmpty
+        ? "切换到 \(candidate.rawValue)"
+        : "\(candidate.rawValue) · \(label)，点击切换")
+    return Button {
+      onSelect(candidate)
+    } label: {
+      HStack(spacing: 6) {
+        Face(model: candidate, size: 16)
+          .opacity(active ? 1 : 0.72)
+        Text(candidate.rawValue)
+          .font(.system(size: 13.5, weight: active ? .semibold : .regular))
+          .foregroundStyle(active ? Color.primary : Color.secondary)
+        switch state {
+        case .choice:
+          Image(systemName: "questionmark.bubble.fill")
+            .font(.system(size: 10)).foregroundStyle(.orange)
+        case .paused:
+          Image(systemName: "exclamationmark.circle.fill")
+            .font(.system(size: 11)).foregroundStyle(.orange)
+        case .running:
+          PulsingRunningDot(animating: !reduceMotion, size: 6.5)
+        case .unseen:
+          Circle().fill(Color.accentColor).frame(width: 6.5, height: 6.5)
+        case .none:
+          EmptyView()
+        }
+      }
+      .padding(.horizontal, 10)
+      .frame(height: 28)
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .slidingSegment(candidate)
+    .accessibilityLabel(label.isEmpty ? candidate.rawValue : "\(candidate.rawValue)，\(label)")
+    .accessibilityAddTraits(active ? .isSelected : [])
+    .help(tip)
+  }
+
+  var body: some View {
+    let answer = group.answer(selected)
+    let slot = group.waiting[selected]
+    HStack(spacing: 10) {
+      SlidingCapsuleTrack(
+        selection: selected, padding: 2.5,
+        thumbBorder: selected.accentColor.opacity(0.45), thumbBorderWidth: 1.2
+      ) {
+        ForEach(Participant.allCases, id: \.self) { segment($0) }
+      }
+      ReplyMeta(setting: answer?.setting ?? slot?.setting, regarding: answer?.regarding)
+    }
   }
 }
 
@@ -186,16 +354,17 @@ extension ReplyHeader where Trailing == EmptyView {
 struct StreamingBody: View {
   let slot: Pending
   @State private var width: CGFloat = 0
+  @State private var splitter = StreamingMarkdown.Incremental()
   var body: some View {
     let text = slot.preview
     if !text.isEmpty {
-      let parts = StreamingMarkdown.split(text)
+      let parts = splitter.split(text)
       VStack(alignment: .leading, spacing: 14) {
         ForEach(parts.stable.indices, id: \.self) { i in
-          ResponseBody(text: parts.stable[i], streaming: true).equatable()
+          ResponseBody(text: parts.stable[i], streaming: true, cache: false).equatable()
         }
         if !parts.tail.isEmpty {
-          if parts.openFence || parts.tail.count >= 1500 {
+          if parts.openFence || parts.tail.count >= 1500 || StreamingMarkdown.hasTable(parts.tail) {
             StreamingText(text: parts.tail, width: width)
               .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
           } else {
@@ -324,22 +493,9 @@ private struct MessageTime: View {
   }
 }
 
-private struct IsolatedBadge: View {
-  @Environment(\.colorScheme) private var scheme
-  var body: some View {
-    Label("隔离", systemImage: "eye.slash")
-      .font(.system(size: 11, weight: .medium))
-      .foregroundStyle(Color.orange.opacity(scheme == .dark ? 0.92 : 0.85))
-      .padding(.horizontal, 7).padding(.vertical, 2)
-      .background(Color.orange.opacity(scheme == .dark ? 0.14 : 0.09), in: Capsule())
-      .help("该轮以隔离模式发送，未附带双方记录")
-  }
-}
-
 private struct MessageActions: View {
   let line: DiscussionLine
   var separate = false
-  var hideMode = false
   @Environment(\.messageHover) private var hover
   @State private var copied = false
   private var hovered: Bool { hover?.hovered ?? false }
@@ -347,16 +503,12 @@ private struct MessageActions: View {
   var body: some View {
     HStack(spacing: 7) {
       if separate { Text("隔离").help("发送时未附带群聊记录") }
-      if line.speaker == "我" {
-        if !hideMode, let mode = line.questionMode { Text(verbatim: mode) }
-        MessageTime(date: line.addedAt)
-      }
       if !line.text.isEmpty || !line.quotes.isEmpty {
         Button {
           copied = copyMessageText(line.includingQuote)
         } label: {
           Image(systemName: copied ? "checkmark" : "square.on.square")
-            .frame(width: 24, height: 24).contentShape(Rectangle())
+            .frame(width: 22, height: 22).contentShape(Rectangle())
         }.buttonStyle(.plain).help("复制原文").accessibilityLabel("复制原文")
           .task(id: copied) {
             guard copied else { return }
@@ -364,7 +516,7 @@ private struct MessageActions: View {
             copied = false
           }
       }
-      if line.speaker != "我" { MessageTime(date: line.addedAt) }
+      MessageTime(date: line.addedAt)
     }
     .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
     .opacity(hovered ? 1 : 0).allowsHitTesting(hovered).accessibilityHidden(!hovered)
@@ -391,7 +543,7 @@ private struct QuoteCard: View {
         }.padding(.leading, 10)
           .frame(maxWidth: .infinity, alignment: .leading)
           .overlay(alignment: .leading) {
-            Capsule().fill(quote.author == .gpt ? Color.blue : Color.purple).frame(width: 3)
+            Capsule().fill(quote.author.accentColor).frame(width: 3)
           }.contentShape(Rectangle())
       }.buttonStyle(.plain).help("回到原回答")
       if let remove {
@@ -449,12 +601,13 @@ private struct QuestionRow: View {
   let room: Room
   let line: DiscussionLine
   let unconfirmed: Bool
+  let turnNumber: Int?
   @Environment(\.colorScheme) private var scheme
   @State private var expanded = false
-  @State private var fullHeight: CGFloat = 0
+  @State private var measuredFoldable: Bool?
 
   private var foldable: Bool {
-    fullHeight > 0 ? QuestionCollapse.shouldFold(fullHeight) : QuestionCollapse.likelyLong(line.text)
+    measuredFoldable ?? QuestionCollapse.likelyLong(line.text)
   }
   private var folded: Bool { foldable && !expanded }
 
@@ -462,7 +615,9 @@ private struct QuestionRow: View {
     VStack(alignment: .leading, spacing: 0) {
       Text(verbatim: line.text).textSelection(.enabled).lineSpacing(4)
         .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+        .onGeometryChange(for: Bool.self) { QuestionCollapse.shouldFold($0.size.height) } action: {
+          if measuredFoldable != $0 { measuredFoldable = $0 }
+        }
         .frame(maxHeight: folded ? QuestionCollapse.previewHeight : nil, alignment: .top)
         .clipped()
         .contentShape(Rectangle())
@@ -488,52 +643,68 @@ private struct QuestionRow: View {
       }
     }
   }
+  private var isolated: Bool { line.sharingAtSend == false }
+
+  private var questionFooter: some View {
+    HStack(spacing: 10) {
+      if let turnNumber {
+        Text("第 \(turnNumber) 轮").monospacedDigit()
+      }
+      if turnNumber != nil && line.addedAt != nil {
+        Spacer(minLength: 10)
+      }
+      MessageTime(date: line.addedAt)
+    }
+    .font(.system(size: 11))
+    .foregroundStyle(.secondary.opacity(0.85))
+    .lineLimit(1)
+    .frame(height: 16)
+  }
+
   var body: some View {
-    VStack(alignment: .trailing, spacing: 4) {
+    let hasBubble = !line.text.isEmpty || !line.quotes.isEmpty
+    let hasFooter = turnNumber != nil || line.addedAt != nil
+    let bubbleFill = isolated
+      ? Color.orange.opacity(scheme == .dark ? 0.24 : 0.13)
+      : Color.blue.opacity(scheme == .dark ? 0.23 : 0.10)
+    VStack(alignment: .trailing, spacing: 6) {
       if let files = line.files, !files.isEmpty {
         AttachmentStrip(files: files)
       }
-      if !line.text.isEmpty || !line.quotes.isEmpty {
-        Group {
-          if line.quotes.isEmpty {
-            questionText
-          } else {
-            BubbleWidth {
-              VStack(alignment: .leading, spacing: 8) {
-                ForEach(line.quotes, id: \.self) { quote in
-                  QuoteCard(quote: quote, jump: { room.searchJump = quote.sourceID })
-                }
-                if !line.text.isEmpty { questionText }
-              }
+      if hasBubble {
+        let bubble = RoundedRectangle(cornerRadius: 18)
+        BubbleWidth {
+          VStack(alignment: .leading, spacing: 5) {
+            ForEach(line.quotes, id: \.self) { quote in
+              QuoteCard(quote: quote, jump: { room.searchJump = quote.sourceID })
             }
+            if !line.text.isEmpty { questionText }
+            if hasFooter { questionFooter }
           }
-        }.padding(.horizontal, 15).padding(.vertical, 11)
-          .background(Color.blue.opacity(scheme == .dark ? 0.23 : 0.10), in: RoundedRectangle(cornerRadius: 18))
-          .overlay {
-            if room.searchMatch == line.id {
-              RoundedRectangle(cornerRadius: 18).strokeBorder(Color.accentColor, lineWidth: 1.5)
-                .allowsHitTesting(false)
-            }
+        }
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, hasFooter ? 8 : 10)
+        .background(bubbleFill, in: bubble)
+        .overlay {
+          if room.searchMatch == line.id {
+            bubble.strokeBorder(Color.accentColor, lineWidth: 1.5).allowsHitTesting(false)
+          } else if isolated {
+            bubble.strokeBorder(Color.orange.opacity(scheme == .dark ? 0.42 : 0.30), lineWidth: 1)
+              .allowsHitTesting(false)
           }
+        }
+        .help(isolated ? "隔离模式发送 · 未共享双方记录" : "")
+      } else if hasFooter {
+        questionFooter
       }
       if unconfirmed {
         Text("送达未确认 · 暂不共享").font(.caption).foregroundStyle(.secondary)
       }
     }
-    // Put the actions inside the existing gap so moving onto Copy keeps the row hovered.
-    .frame(minWidth: line.sharingAtSend == false ? 154 : (line.sharingAtSend == nil ? 84 : 128), alignment: .trailing)
-    .padding(.bottom, messageGap)
-    .overlay(alignment: .bottomTrailing) {
-      HStack(spacing: 8) {
-        MessageActions(line: line, hideMode: line.sharingAtSend == false)
-        if line.sharingAtSend == false { IsolatedBadge() }
-      }.frame(height: messageGap)
-    }
-    .modifier(MessageHover())
-    .padding(.bottom, replyBorderInset)
-    .accessibilityHint(Text(verbatim: line.questionMode ?? ""))
+    .padding(.bottom, 16 + replyBorderInset)
+    .accessibilityHint(Text(verbatim: [turnNumber.map { "第 \($0) 轮" }, line.questionMode].compactMap { $0 }.joined(separator: " · ")))
     .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in questionWidth(in: width) }
     .frame(maxWidth: .infinity, alignment: .trailing)
+    .padding(.trailing, -replySurfaceOutset)
     .onChange(of: room.searchMatch == line.id, initial: true) { _, matched in
       if matched { expanded = true }
     }
@@ -542,10 +713,11 @@ private struct QuestionRow: View {
 
 private struct AnswerRow: View {
   let line: DiscussionLine
+  var showHeader = true
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let model = Participant(rawValue: line.speaker) {
+      if showHeader, let model = Participant(rawValue: line.speaker) {
         ReplyHeader(model: model, setting: line.setting, regarding: line.regarding)
       }
       if !line.text.isEmpty {
@@ -568,6 +740,7 @@ struct ResponseGroup: Identifiable {
   }
   let id: ID
   var separate = false
+  var hasTurnNumber = false
   var firstReply: Participant?
   var first: DiscussionLine?
   var second: DiscussionLine?
@@ -581,6 +754,17 @@ struct ResponseGroup: Identifiable {
     first?.id == lineID || second?.id == lineID
       || additions.values.joined().contains { $0.id == lineID }
   }
+
+  func participant(for lineID: UUID) -> Participant? {
+    if first?.id == lineID, let first { return Participant(rawValue: first.speaker) }
+    if second?.id == lineID, let second { return Participant(rawValue: second.speaker) }
+    for (model, lines) in additions where lines.contains(where: { $0.id == lineID }) {
+      return model
+    }
+    return nil
+  }
+
+  var isDual: Bool { models.count == 2 }
 
   var models: [Participant] {
     let active = Participant.allCases.filter { answer($0) != nil || waiting[$0] != nil }
@@ -676,6 +860,7 @@ struct ResponseGroup: Identifiable {
         i += 2
       }
       group.separate = line.sharingAtSend == false
+      group.hasTurnNumber = line.turnNumber != nil
       group.firstReply = line.firstReply
       rows.append(group)
     }
@@ -684,48 +869,47 @@ struct ResponseGroup: Identifiable {
 }
 
 private struct ReplySurface: ViewModifier {
+  private static let geminiTint = Color(red: 0.44, green: 0.39, blue: 0.98)
+  private static let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
   let model: Participant?
   let receipt: Receipt?
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var fill: Color {
     switch model {
-    case .gpt:
-      Color.primary.opacity(scheme == .dark ? 0.048 : 0.030)
-    case .gemini:
-      Color(red: 0.44, green: 0.39, blue: 0.98).opacity(scheme == .dark ? 0.095 : 0.046)
-    case nil:
-      .clear
+    case .gpt: Color.primary.opacity(scheme == .dark ? 0.048 : 0.030)
+    case .gemini: Self.geminiTint.opacity(scheme == .dark ? 0.095 : 0.046)
+    case nil: .clear
     }
   }
 
   private var border: Color {
     guard let receipt else { return .clear }
-    switch model {
-    case .gemini:
-      return Color(red: 0.44, green: 0.39, blue: 0.98).opacity(receipt.delivered ? 0.16 : 0.32)
-    default:
-      return Color.primary.opacity(receipt.delivered ? 0.105 : 0.24)
-    }
+    return model == .gemini
+      ? Self.geminiTint.opacity(receipt.delivered ? 0.16 : 0.32)
+      : Color.primary.opacity(receipt.delivered ? 0.105 : 0.24)
+  }
+
+  private func surfaceLayer<V: View>(_ view: V) -> some View {
+    view
+      .padding(.horizontal, -replySurfaceOutset).padding(.vertical, -replyBorderInset)
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: model)
+      .accessibilityHidden(true).allowsHitTesting(false)
   }
 
   func body(content: Content) -> some View {
     content
       .background {
-        if model != nil {
-          RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(fill)
-            .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
-            .accessibilityHidden(true).allowsHitTesting(false)
-        }
+        if model != nil { surfaceLayer(Self.cardShape.fill(fill)) }
       }
       .overlay {
         if let receipt {
-          RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(border,
-              style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.delivered ? [] : [4, 4]))
-            .padding(.horizontal, -16).padding(.vertical, -replyBorderInset)
-            .accessibilityHidden(true).allowsHitTesting(false)
+          surfaceLayer(
+            Self.cardShape.strokeBorder(
+              border,
+              style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: receipt.delivered ? [] : [4, 4])
+            ))
         }
       }
   }
@@ -797,7 +981,7 @@ private struct TranscriptViewport: NSViewRepresentable {
   func makeNSView(context: Context) -> Viewport { Viewport(content) }
   func updateNSView(_ view: Viewport, context: Context) {
     if view.host.rootView.room !== content.room
-      || view.host.rootView.composerHeight != content.composerHeight {
+      || view.host.rootView.scrollState !== content.scrollState {
       view.host.rootView = content
     }
     view.resizing = resizing
@@ -808,12 +992,13 @@ private struct TranscriptViewport: NSViewRepresentable {
 }
 
 private struct RoomTranscript: View {
-  let composerHeight: CGFloat
   let room: Room
+  let scrollState: TranscriptScrollState
   var body: some View {
     // Scroll position and paging change more often than the underlying conversation.
-    TranscriptRows(room: room, composerHeight: composerHeight,
-      rows: ResponseGroup.make(room.discussion.lines, pending: room.pending))
+    TranscriptRows(room: room, scrollState: scrollState,
+      rows: ResponseGroup.make(room.discussion.lines, pending: room.pending),
+      turnNumbers: room.discussion.turnNumbers())
       .modifier(ReplyFileLinks(roots: room.independent.roots))
   }
 }
@@ -876,35 +1061,7 @@ private struct BottomAnchor: NSViewRepresentable {
   }
 }
 
-// Only the answer crossing the top edge can offer a jump. Its content-space
-// origin stays fixed while scrolling, including when two answers are stacked.
 private enum TranscriptSpace { case content }
-
-enum ReplyStart {
-  static func canJump(height: CGFloat, visibleTop: CGFloat) -> Bool {
-    visibleTop > 24 && height - visibleTop > 48
-  }
-}
-
-@Observable final class ReplyStartTracker {
-  @ObservationIgnored private var active = [UUID: CGFloat]()
-  private(set) var target: CGFloat?
-
-  func update(_ id: UUID, value: CGFloat?) {
-    if let value {
-      if active[id] == value { return }
-      active[id] = value
-    } else {
-      guard active.removeValue(forKey: id) != nil else { return }
-    }
-    let next = active.values.max()
-    if target != next { target = next }
-  }
-
-  func setTarget(_ next: CGFloat?) {
-    if target != next { target = next }
-  }
-}
 
 // Keep transient scroll state and static content-space frames out of TranscriptRows.body
 // so trackpad flicks never trigger full-transcript SwiftUI diffs or per-row geometry queries.
@@ -912,9 +1069,10 @@ enum ReplyStart {
   @ObservationIgnored var scrolling = false
   @ObservationIgnored var visibleMinY: CGFloat = 0
   @ObservationIgnored var rowFrames = [ResponseGroup.ID: CGRect]()
-  @ObservationIgnored private var replyFrames = [UUID: CGRect]()
   private(set) var following = true
-  let replyStart = ReplyStartTracker()
+  private(set) var scrolledDown = false
+  private(set) var composerHeight: CGFloat = 0
+  private(set) var latestRequest = 0
 
   var shouldFollowBottom: Bool { following && !scrolling }
 
@@ -922,32 +1080,18 @@ enum ReplyStart {
     if following != value { following = value }
   }
 
-  func registerReply(_ id: UUID, frame: CGRect) {
-    if replyFrames[id] == frame { return }
-    replyFrames[id] = frame
-    recomputeReplyStart()
+  func setComposerHeight(_ value: CGFloat) {
+    if abs(composerHeight - value) > 0.5 { composerHeight = value }
   }
 
-  func unregisterReply(_ id: UUID) {
-    guard replyFrames.removeValue(forKey: id) != nil else { return }
-    recomputeReplyStart()
+  func requestLatest() {
+    latestRequest &+= 1
   }
 
   func updateVisibleTop(_ minY: CGFloat) {
     visibleMinY = minY
-    recomputeReplyStart()
-  }
-
-  private func recomputeReplyStart() {
-    var best: CGFloat?
-    for frame in replyFrames.values {
-      let top = visibleMinY - frame.minY
-      if ReplyStart.canJump(height: frame.height, visibleTop: top) {
-        let origin = frame.minY.rounded()
-        if best == nil || origin > best! { best = origin }
-      }
-    }
-    replyStart.setTarget(best)
+    let down = minY > 24
+    if scrolledDown != down { scrolledDown = down }
   }
 
   func readingPosition(at minY: CGFloat) -> ReadingPosition? {
@@ -963,77 +1107,69 @@ enum ReplyStart {
   }
 }
 
-extension EnvironmentValues {
-  @Entry var transcriptScrollState: TranscriptScrollState? = nil
-}
-
-private struct TrackReplyStart: ViewModifier {
-  @Environment(\.transcriptScrollState) private var scrollState
-  @State private var id = UUID()
-
-  func body(content: Content) -> some View {
-    content
-      .onGeometryChange(for: CGRect.self) { proxy in
-        proxy.frame(in: .named(TranscriptSpace.content)).integral
-      } action: { frame in
-        scrollState?.registerReply(id, frame: frame)
-      }
-      .onDisappear {
-        scrollState?.unregisterReply(id)
-      }
-  }
-}
-
-private struct TranscriptBottomFade: View {
-  let scrollState: TranscriptScrollState
-  let bottomInset: CGFloat
+private struct TranscriptJumpButton: View {
+  let icon: String
+  let title: String
+  let action: () -> Void
+  @State private var hovering = false
 
   var body: some View {
-    if !scrollState.following {
-      let paper = Color(nsColor: .textBackgroundColor)
-      LinearGradient(colors: [paper.opacity(0), paper], startPoint: .top, endPoint: .bottom)
-        .frame(height: 36).padding(.bottom, bottomInset)
-        .modifier(TranscriptScrollerInset()).allowsHitTesting(false)
-    }
-  }
-}
-
-private struct TranscriptJumpButtons: View {
-  let scrollState: TranscriptScrollState
-  let bottomInset: CGFloat
-  let jumpToReply: (CGFloat) -> Void
-  let latest: () -> Void
-
-  private func jumpButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Image(systemName: icon).frame(width: 30, height: 30)
+      Image(systemName: icon)
+        .font(.system(size: 13.5, weight: .medium))
+        .foregroundStyle(Color.primary.opacity(hovering ? 0.95 : 0.78))
+        .frame(width: 34, height: 34)
+        .background(Color.primary.opacity(hovering ? 0.05 : 0), in: Circle())
         .background(.regularMaterial, in: Circle())
-        .shadow(color: .black.opacity(0.12), radius: 4, y: 1)
-    }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+        .overlay(Circle().strokeBorder(Color.primary.opacity(0.08)))
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
+        .contentShape(Circle())
+    }.buttonStyle(.plain)
+      .onHover { hovering = $0 }
+      .help(title).accessibilityLabel(title)
   }
+}
+
+private struct TranscriptTopJumpButton: View {
+  let scrollState: TranscriptScrollState
+  let hasEarlier: Bool
+  let jumpToTop: () -> Void
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    VStack(spacing: 6) {
-      if let start = scrollState.replyStart.target {
-        jumpButton("arrow.up", "回到本条回答开头") { jumpToReply(start) }
+    let visible = hasEarlier || scrollState.scrolledDown
+    Group {
+      if visible {
+        TranscriptJumpButton(icon: "arrow.up", title: "回到对话顶部", action: jumpToTop)
+          .transition(.opacity.combined(with: .scale(scale: 0.9)))
       }
-      if !scrollState.following {
-        jumpButton("arrow.down", "回到最新消息", action: latest)
-      }
-    }.padding(.bottom, bottomInset + 8).modifier(TranscriptScrollerInset())
+    }
+    .padding(.top, 10)
+    .modifier(TranscriptScrollerInset())
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: visible)
   }
 }
 
 private struct TranscriptRows: View {
   let room: Room
-  let composerHeight: CGFloat
+  let scrollState: TranscriptScrollState
   let rows: [ResponseGroup]
+  let turnNumbers: [UUID: Int]
   @State private var position = ScrollPosition(idType: ResponseGroup.ID.self)
-  @State private var scrollState = TranscriptScrollState()
   @State private var historyStart: Int?
   @State private var searchEnd: Int?
   @State private var restoring: ReadingPosition?
+  @State private var pendingJump: (id: ResponseGroup.ID, token: UUID)?
   @State private var steppedTo: UUID?
+  @State private var stepBadge: (text: String, token: UUID)?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var composerHeight: CGFloat { scrollState.composerHeight }
+  private func jumpClearance(for id: ResponseGroup.ID) -> CGFloat {
+    switch id {
+    case .message: 8
+    case .replies: replyBorderInset + 10
+    }
+  }
   private struct ScrollSample: Equatable {
     let bucket: Int
     let atTop: Bool
@@ -1043,12 +1179,14 @@ private struct TranscriptRows: View {
   private var bottomInset: CGFloat { composerHeight + updateHeight }
 
   @ViewBuilder private func footer(
-    _ line: DiscussionLine?, latest: DiscussionLine? = nil, receipt: Receipt?, separate: Bool = false
+    _ line: DiscussionLine?, latest: DiscussionLine? = nil, receipt: Receipt?, separate: Bool = false,
+    hasTurnNumber: Bool = false
   ) -> some View {
     if let line {
       HStack {
         MessageActions(line: latest ?? line, separate: separate)
-        ReplyDetails(context: (latest?.report ?? line.report)?.context, room: room, line: line)
+        ReplyDetails(context: (latest?.report ?? line.report)?.context, room: room, line: line,
+          questionHasTurnNumber: hasTurnNumber)
         Spacer(minLength: 8)
         if let receipt {
           ReceiptButton(receipt: receipt, supplement: latest != nil, room: room)
@@ -1058,11 +1196,11 @@ private struct TranscriptRows: View {
       Color.clear.frame(height: 0)
     }
   }
-  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup) -> some View {
+  @ViewBuilder private func column(_ model: Participant, group: ResponseGroup, showHeader: Bool = true) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let updates = group.additions[model] ?? []
       if let answer = group.answer(model) {
-        AnswerRow(line: answer)
+        AnswerRow(line: answer, showHeader: showHeader)
           .searchHighlight(room.searchMatch == answer.id).id(answer.id)
         ForEach(updates) { update in
           if let date = update.addedAt {
@@ -1077,52 +1215,111 @@ private struct TranscriptRows: View {
           if let files = update.files { AttachmentStrip(files: files, reply: true) }
         }
       }
-      if let slot = group.waiting[model] { LiveActivity(room: room, model: model, slot: slot) }
+      if let slot = group.waiting[model] {
+        LiveActivity(room: room, model: model, slot: slot, showHeader: showHeader)
+          .id(slot.token)
+      }
     }
   }
-  @ViewBuilder private func reply(_ model: Participant, in group: ResponseGroup) -> some View {
+  private func switchReply(to target: Participant, for questionID: UUID) {
+    guard let group = rows.first(where: { $0.id == .replies(questionID) }), group.isDual else { return }
+    let current = room.activeReply(in: group)
+    guard current != target else {
+      room.clearUnseenReply(target, for: questionID)
+      return
+    }
+    let rowID = ResponseGroup.ID.replies(questionID)
+    let frame = scrollState.rowFrames[rowID]
+    let scrolledPastTop = frame.map { scrollState.visibleMinY > $0.minY + 4 } ?? false
+    // Prevent BottomAnchor from jumping to the end of a tall completed or already-streamed reply.
+    let targetHasContent = group.answer(target) != nil || !(group.waiting[target]?.preview.isEmpty ?? true)
+    if scrolledPastTop || targetHasContent {
+      scrollState.setFollowing(false)
+    }
+    restoring = nil
+    room.selectReply(target, for: questionID)
+    if scrolledPastTop, let frame {
+      position.scrollTo(y: max(0, frame.minY - jumpClearance(for: rowID)))
+    }
+  }
+  @ViewBuilder private func reply(_ model: Participant, in group: ResponseGroup, dualQuestionID: UUID? = nil) -> some View {
     let answer = group.answer(model)
     let latest = group.additions[model]?.last
     // The outline and mascot always describe the same delivery, including follow-ups.
     let receipt = (latest ?? answer).flatMap { room.receipt(for: $0) }
     VStack(alignment: .leading, spacing: 10) {
-      column(model, group: group)
-      footer(answer, latest: latest, receipt: receipt, separate: group.separate)
+      if let dualQuestionID {
+        DualReplyHeader(room: room, group: group, questionID: dualQuestionID, selected: model) {
+          switchReply(to: $0, for: dualQuestionID)
+        }
+      }
+      column(model, group: group, showHeader: dualQuestionID == nil)
+      footer(answer, latest: latest, receipt: receipt, separate: group.separate,
+        hasTurnNumber: group.hasTurnNumber)
+        .id(model)
     }.replySurface(model, receipt: receipt)
-      .modifier(MessageHover()).modifier(TrackReplyStart())
+      .modifier(MessageHover())
   }
   @ViewBuilder private func replies(_ group: ResponseGroup) -> some View {
-    let models = group.models
     if case .message = group.id, let line = group.first {
       let receipt = room.receipt(for: line)
       VStack(alignment: .leading, spacing: 10) {
         AnswerRow(line: line).searchHighlight(room.searchMatch == line.id)
-        footer(line, receipt: receipt)
+        footer(line, receipt: receipt, hasTurnNumber: false)
       }.replySurface(Participant(rawValue: line.speaker), receipt: receipt)
-        .modifier(MessageHover()).modifier(TrackReplyStart())
-    } else {
-      VStack(alignment: .leading, spacing: 41) {
-        ForEach(models, id: \.self) { model in
-          reply(model, in: group)
-        }
-      }
+        .modifier(MessageHover())
+    } else if case .replies(let questionID) = group.id, let selected = room.activeReply(in: group) {
+      reply(selected, in: group, dualQuestionID: group.isDual ? questionID : nil)
     }
   }
   private func earlier(_ start: Int) {
     guard start > 0, start < rows.count else { return }
     scrollState.setFollowing(false)
-    historyStart = ResponseGroup.pageStart(rows, before: start)
+    let nextStart = ResponseGroup.pageStart(rows, before: start)
+    historyStart = nextStart
+    let currentEnd = searchEnd ?? rows.count
+    let maxWindow = 48
+    if currentEnd - nextStart > maxWindow {
+      let trimmed = min(rows.count, nextStart + maxWindow)
+      searchEnd = trimmed < rows.count ? trimmed : nil
+    }
     position.scrollTo(id: rows[start].id, anchor: .top)
   }
-  private func jumpToReply(_ start: CGFloat) {
+  private func clearNavigation() {
+    steppedTo = nil
     restoring = nil
+    pendingJump = nil
+  }
+
+  private func syncFollowing(atEnd: Bool) {
+    let nextFollowing = searchEnd == nil && atEnd
+    scrollState.setFollowing(nextFollowing)
+    if nextFollowing {
+      restoring = nil
+      room.readingPosition = nil
+    }
+  }
+
+  private func restoredY(for place: ReadingPosition, in frame: CGRect) -> CGFloat {
+    max(0, frame.minY + min(place.offset, max(0, frame.height - 24)))
+  }
+
+  private func jumpToTop() {
+    guard !rows.isEmpty else { return }
+    clearNavigation()
     scrollState.setFollowing(false)
-    position.scrollTo(y: max(0, start - 12))
+    if (historyStart ?? 0) > 0 {
+      let next = ResponseGroup.pageEnd(rows, from: 0)
+      searchEnd = next < rows.count ? next : nil
+      historyStart = 0
+      DispatchQueue.main.async { position.scrollTo(edge: .top) }
+    } else {
+      position.scrollTo(edge: .top)
+    }
   }
 
   private func latest() {
-    steppedTo = nil
-    restoring = nil
+    clearNavigation()
     room.readingPosition = nil
     scrollState.setFollowing(true)
     if searchEnd != nil {
@@ -1132,24 +1329,93 @@ private struct TranscriptRows: View {
     position.scrollTo(edge: .bottom)
   }
 
-  private func showPage(at index: Int) {
+  @discardableResult
+  private func showPage(at index: Int, backward: Bool = false) -> Bool {
     scrollState.setFollowing(false)
     if let currentStart = historyStart {
       let currentEnd = searchEnd ?? rows.count
-      if index >= currentStart && index < currentEnd { return }
+      if index >= currentStart && index < currentEnd { return false }
     }
-    let next = ResponseGroup.pageEnd(rows, from: index)
-    searchEnd = next < rows.count ? next : nil
-    historyStart = min(max(0, index - 1), ResponseGroup.pageStart(rows, before: next))
+    let nextEnd: Int?
+    let nextStart: Int
+    if backward {
+      let end = min(rows.count, index + 2)
+      nextEnd = end < rows.count ? end : nil
+      nextStart = min(index, ResponseGroup.pageStart(rows, before: end))
+    } else {
+      let end = ResponseGroup.pageEnd(rows, from: index)
+      nextEnd = end < rows.count ? end : nil
+      nextStart = min(max(0, index - 1), ResponseGroup.pageStart(rows, before: end))
+    }
+    let changed = historyStart != nextStart || searchEnd != nextEnd
+    searchEnd = nextEnd
+    historyStart = nextStart
+    if changed { scrollState.rowFrames.removeAll() }
+    return changed
   }
 
-  @ViewBuilder private func rowView(_ group: ResponseGroup) -> some View {
+  private func showStepBadge(_ text: String) {
+    let token = UUID()
+    stepBadge = (text, token)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+      if stepBadge?.token == token { stepBadge = nil }
+    }
+  }
+
+  private func jumpTo(_ id: UUID, backward: Bool = false, announce: Bool = false, reader: ScrollViewProxy) {
+    guard let index = rows.firstIndex(where: { $0.contains(id) }) else { return }
+    let row = rows[index]
+    var scrollToRow = false
+    if case .replies(let questionID) = row.id, let model = row.participant(for: id) {
+      if row.isDual { room.selectReply(model, for: questionID) }
+      scrollToRow = row.answer(model)?.id == id
+    }
+    let wasSettling = pendingJump != nil
+    restoring = nil
+    pendingJump = nil
+    steppedTo = row.first?.speaker == "我" ? id : nil
+    if announce, let line = row.first, let turn = line.turnNumber ?? turnNumbers[line.id] {
+      let total = max(turn, turnNumbers.values.max() ?? turn)
+      showStepBadge("第 \(turn) / \(total) 轮")
+    }
+    let pageChanged = showPage(at: index, backward: backward)
+    let destination = row.id
+    if scrollToRow || destination == .message(id) {
+      let frame = scrollState.rowFrames[destination]
+      if let frame {
+        position.scrollTo(y: max(0, frame.minY - jumpClearance(for: destination)))
+      }
+      if pageChanged || wasSettling || frame == nil {
+        let token = UUID()
+        pendingJump = (destination, token)
+        DispatchQueue.main.async { attemptJump() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+          if pendingJump?.token == token { pendingJump = nil }
+        }
+      }
+    } else {
+      DispatchQueue.main.async {
+        reader.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.14))
+      }
+    }
+  }
+
+  @ViewBuilder private func rowView(_ group: ResponseGroup, isLast: Bool) -> some View {
     if case .message = group.id, let line = group.first, line.speaker == "我" {
       let unconfirmed = room.discussion.unconfirmed.contains(line.id)
         && !room.pending.values.contains { $0.question.line.id == line.id && $0.paused == nil }
-      QuestionRow(room: room, line: line, unconfirmed: unconfirmed)
+      QuestionRow(room: room, line: line, unconfirmed: unconfirmed,
+        turnNumber: line.turnNumber ?? turnNumbers[line.id])
     } else {
-      replies(group).padding(.bottom, messageGap)
+      replies(group).padding(.bottom, isLast ? replyBorderInset + 8 : messageGap)
+    }
+  }
+
+  private func attemptJump() {
+    guard let target = pendingJump, let frame = scrollState.rowFrames[target.id] else { return }
+    let targetY = max(0, frame.minY - jumpClearance(for: target.id))
+    if abs(scrollState.visibleMinY - targetY) > 1 {
+      position.scrollTo(y: targetY)
     }
   }
 
@@ -1157,8 +1423,7 @@ private struct TranscriptRows: View {
     guard let place = restoring, composerHeight > 0, let frame = scrollState.rowFrames[place.row] else {
       return
     }
-    let offset = min(place.offset, max(0, frame.height - 24))
-    let targetY = max(0, frame.minY + offset)
+    let targetY = restoredY(for: place, in: frame)
     if abs(scrollState.visibleMinY - targetY) > 4 {
       position.scrollTo(y: targetY)
     } else {
@@ -1177,12 +1442,13 @@ private struct TranscriptRows: View {
             .padding(.bottom, messageGap)
         }
         ForEach(rows[min(start, end)..<end]) { group in
-          rowView(group)
+          rowView(group, isLast: end == rows.count && group.id == rows.last?.id)
             .onGeometryChange(for: CGRect.self) { proxy in
               proxy.frame(in: .named(TranscriptSpace.content)).integral
             } action: { frame in
               scrollState.rowFrames[group.id] = frame
               if restoring?.row == group.id { attemptRestore() }
+              if pendingJump?.id == group.id { attemptJump() }
             }
             .onDisappear { scrollState.rowFrames.removeValue(forKey: group.id) }
             .id(group.id)
@@ -1192,14 +1458,13 @@ private struct TranscriptRows: View {
             let next = ResponseGroup.pageEnd(rows, from: end)
             searchEnd = next < rows.count ? next : nil
             position.scrollTo(id: rows[end].id, anchor: .top)
-          }.buttonStyle(.plain).padding(.bottom, messageGap)
+          }.buttonStyle(.plain).foregroundStyle(.secondary)
+            .padding(.bottom, messageGap)
         }
       }.scrollTargetLayout().font(.system(size: 15))
-        .conversationWidth()
-        .padding(.top, 24).padding(.bottom, 16)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity).padding(.horizontal, conversationInset)
+        .padding(.top, start > 0 ? 52 : 24)
         .coordinateSpace(name: TranscriptSpace.content)
-        .environment(\.transcriptScrollState, scrollState)
         .background {
           BottomAnchor(scrollState: scrollState, bottomInset: bottomInset).allowsHitTesting(false)
         }
@@ -1221,28 +1486,24 @@ private struct TranscriptRows: View {
         if ready { attemptRestore() }
       }
       .onRelayCommand { action in
-        if action == .replyStart, let target = scrollState.replyStart.target { jumpToReply(target) }
-        if action == .latest { latest() }
         guard action == .previous || action == .next else { return }
-        let anchor = steppedTo.map(ResponseGroup.ID.message) ?? room.readingPosition?.row
-        if let id = ResponseGroup.adjacentQuestion(rows, from: anchor, forward: action == .next) {
-          room.searchJump = id
-        } else if action == .next { latest() }
+        let forward = action == .next
+        let anchor = steppedTo.map(ResponseGroup.ID.message)
+          ?? (scrollState.following ? nil : scrollState.readingPosition(at: scrollState.visibleMinY)?.row)
+          ?? room.readingPosition?.row
+        if let id = ResponseGroup.adjacentQuestion(rows, from: anchor, forward: forward) {
+          jumpTo(id, backward: !forward, announce: true, reader: reader)
+        } else if forward {
+          latest()
+          showStepBadge("已到最新消息")
+        } else {
+          showStepBadge("已是第 1 轮")
+        }
       }
       .onChange(of: room.searchJump, initial: true) { _, id in
         guard let id else { return }
         room.searchJump = nil
-        guard let index = rows.firstIndex(where: { $0.contains(id) }) else { return }
-        restoring = nil
-        steppedTo = rows[index].first?.speaker == "我" ? id : nil
-        showPage(at: index)
-        let destination = rows[index].id
-        DispatchQueue.main.async {
-          switch destination {
-          case .message: position.scrollTo(id: destination, anchor: .top)
-          case .replies: reader.scrollTo(id, anchor: .top)
-          }
-        }
+        jumpTo(id, reader: reader)
       }
       .onScrollGeometryChange(for: ScrollSample.self) { geo in
         ScrollSample(
@@ -1253,37 +1514,26 @@ private struct TranscriptRows: View {
       } action: { old, sample in
         let minY = CGFloat(sample.bucket) * 4
         scrollState.updateVisibleTop(minY)
-        if let place = restoring, let frame = scrollState.rowFrames[place.row] {
-          let offset = min(place.offset, max(0, frame.height - 24))
-          if abs(minY - max(0, frame.minY + offset)) <= 4 { restoring = nil }
+        if let place = restoring, let frame = scrollState.rowFrames[place.row],
+          abs(minY - restoredY(for: place, in: frame)) <= 4
+        {
+          restoring = nil
         }
         if scrollState.scrolling || sample.atEnd {
-          let nextFollowing = searchEnd == nil && sample.atEnd
-          scrollState.setFollowing(nextFollowing)
-          if nextFollowing {
-            restoring = nil
-            room.readingPosition = nil
-          }
+          syncFollowing(atEnd: sample.atEnd)
         }
-        if sample.atTop && !old.atTop, start > 0, !scrollState.following, restoring == nil, room.searchJump == nil {
+        if sample.atTop && !old.atTop, start > 0, scrollState.scrolling, !scrollState.following,
+          restoring == nil, pendingJump == nil, room.searchJump == nil {
           earlier(start)
         }
       }
       .onScrollPhaseChange { _, phase, context in
         let active = phase == .interacting || phase == .decelerating
         scrollState.scrolling = active
-        if active {
-          steppedTo = nil
-          restoring = nil
-        }
+        if active { clearNavigation() }
         let atEnd = context.geometry.atTranscriptEnd
         if active || (phase == .idle && atEnd) {
-          let nextFollowing = searchEnd == nil && atEnd
-          scrollState.setFollowing(nextFollowing)
-          if nextFollowing {
-            restoring = nil
-            room.readingPosition = nil
-          }
+          syncFollowing(atEnd: atEnd)
         }
         if phase == .idle {
           let exactY = context.geometry.visibleRect.minY
@@ -1295,20 +1545,34 @@ private struct TranscriptRows: View {
           }
         }
       }
-      .overlay(alignment: .bottom) {
-        TranscriptBottomFade(scrollState: scrollState, bottomInset: bottomInset)
+      .overlay(alignment: .top) {
+        TranscriptTopJumpButton(scrollState: scrollState, hasEarlier: start > 0, jumpToTop: jumpToTop)
       }
-      .overlay(alignment: .bottom) {
-        TranscriptJumpButtons(
-          scrollState: scrollState, bottomInset: bottomInset,
-          jumpToReply: jumpToReply, latest: latest)
+      .overlay(alignment: .topLeading) {
+        Group {
+          if let badge = stepBadge {
+            Text(badge.text)
+              .font(.system(size: 12, weight: .medium))
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 11).frame(height: 28)
+              .floatingCapsule()
+              .transition(.opacity.combined(with: .scale(scale: 0.94)))
+          }
+        }
+        .padding(.top, 13)
+        .padding(.leading, cardOuterInset + 4)
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: stepBadge?.token)
+      }
+      .onChange(of: scrollState.latestRequest) { _, _ in
+        latest()
       }
       .onChange(of: room.discussion.lines.last?.id) { _, new in
         guard new != nil, let line = room.discussion.lines.last else { return }
         if line.followUpTo != nil && line.regarding != nil { return }
         if line.speaker == "我" && line.regarding == nil {
-          steppedTo = nil
-          restoring = nil
+          clearNavigation()
           room.readingPosition = nil
           scrollState.setFollowing(true)
           searchEnd = nil
@@ -1325,17 +1589,20 @@ private struct TranscriptRows: View {
     ScrollViewReader { reader in transcript(reader) }
       .overlay(alignment: .bottom) {
         updates
-          .frame(maxWidth: .infinity)
-          .modifier(TranscriptScrollerInset(coversTranscript: true))
-          .padding(.bottom, composerHeight)
+          .modifier(TranscriptScrollerInset())
+          .padding(.bottom, composerHeight + 6)
       }
   }
   @ViewBuilder private var updates: some View {
     if let id = room.discussion.unreadFollowUps?.first {
-      HStack {
+      HStack(spacing: 8) {
         Button("查看原回答的新补充") {
           restoring = nil
           scrollState.setFollowing(false)
+          if let latest = room.discussion.lines.last(where: { $0.questionID == id && $0.followUpTo != nil }),
+            let model = Participant(rawValue: latest.speaker) {
+            room.selectReply(model, for: id)
+          }
           let target = ResponseGroup.ID.replies(id)
           if let index = rows.firstIndex(where: { $0.id == target }) {
             if let end = searchEnd, index >= end {
@@ -1345,12 +1612,15 @@ private struct TranscriptRows: View {
               historyStart = min(historyStart ?? 0, max(0, index - 1))
             }
           }
-          position.scrollTo(id: target, anchor: .bottom)
+          DispatchQueue.main.async { position.scrollTo(id: target, anchor: .bottom) }
           dismissUpdate(id)
         }.buttonStyle(.link)
         Button { dismissUpdate(id) } label: { Image(systemName: "xmark") }
           .buttonStyle(.plain).accessibilityLabel("忽略补充提示")
-      }.font(.callout).frame(height: updateHeight)
+      }
+      .font(.callout)
+      .padding(.horizontal, 12).frame(height: 28)
+      .floatingCapsule()
     }
   }
 }
@@ -1365,9 +1635,31 @@ struct SharingPreview: View {
       HStack {
         Text("共享预览").font(.headline)
         Spacer()
-        Picker("接收方", selection: $target) {
-          ForEach(Participant.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }.labelsHidden().pickerStyle(.segmented).frame(width: 174)
+        SlidingCapsuleTrack(
+          selection: target, padding: 2.5,
+          thumbBorder: target.accentColor.opacity(0.45), thumbBorderWidth: 1.2
+        ) {
+          ForEach(Participant.allCases, id: \.self) { model in
+            let selected = model == target
+            Button {
+              target = model
+            } label: {
+              HStack(spacing: 5) {
+                Face(model: model, size: 15).opacity(selected ? 1 : 0.72)
+                Text(model.rawValue)
+                  .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                  .foregroundStyle(selected ? Color.primary : Color.secondary)
+              }
+              .padding(.horizontal, 10)
+              .frame(height: 26)
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .slidingSegment(model)
+            .accessibilityLabel("查看发给 \(model.rawValue) 的共享记录")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+          }
+        }
       }
       Text(discussion.sharing
         ? "下次问 \(target.rawValue) 时附带的历史消息"
@@ -1409,56 +1701,63 @@ struct SharingPreview: View {
 
 private struct RoomComposer: View {
   @Bindable var room: Room
+  let scrollState: TranscriptScrollState
   let onHeight: (CGFloat) -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var scheme
   @State private var dropping = false
   @State private var previewing = false
   @State private var opening = true
+  @State private var headerWidth: CGFloat = 0
   @FocusState private var editing: Bool
-  private var paper: Color { Color(nsColor: .textBackgroundColor) }
   private var isolated: Bool { !room.discussion.sharing }
 
-  @ViewBuilder private var statusBar: some View {
+  private var sendHint: String? {
     if room.incompleteAddress && room.suggestion == nil {
-      Text("请补全 @GPT 或 @Gemini，删除 @ 可问两位。").font(.callout).foregroundStyle(.secondary)
-    } else if room.suggestion == nil && !room.input.isEmpty
+      return "请补全 @GPT 或 @Gemini，删除 @ 可问两位。"
+    }
+    if room.suggestion == nil && !room.input.isEmpty
       && room.recipients.contains(where: { room.pending[$0] != nil })
     {
-      Text(
-        room.pending.count == 1 && room.explicitRecipients.isEmpty
-          ? "还有一位正在回复，可以先 @ 另一位。" : "请等本轮回复后再发送。"
-      ).font(.callout).foregroundStyle(.secondary)
+      return room.pending.count == 1 && room.explicitRecipients.isEmpty
+        ? "还有一位正在回复，可以先 @ 另一位。" : "请等本轮回复后再发送。"
+    }
+    return nil
+  }
+
+  private func dismissNotice(_ action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle())
+    }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
+  }
+
+  @ViewBuilder private var statusBar: some View {
+    if let sendHint {
+      floatingPill { Text(sendHint).font(.callout).foregroundStyle(.secondary) }
     } else if !room.interruptedTargets.isEmpty {
-      HStack(spacing: 8) {
-        Text(room.notice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-        if room.interruptedTargets.count == 1, let target = room.interruptedTargets.first {
-          Button("重发给 \(target.rawValue)") { room.resendInterrupted([target]) }
-            .buttonStyle(.link).font(.callout)
-        } else {
-          Button("重发给双方") { room.resendInterrupted() }
-            .buttonStyle(.link).font(.callout)
-          ForEach(room.interruptedTargets, id: \.self) { target in
-            Button("仅 \(target.rawValue)") { room.resendInterrupted([target]) }
+      floatingPill {
+        HStack(spacing: 8) {
+          Text(room.notice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+          if room.interruptedTargets.count == 1, let target = room.interruptedTargets.first {
+            Button("重发给 \(target.rawValue)") { room.resendInterrupted([target]) }
               .buttonStyle(.link).font(.callout)
+          } else {
+            Button("重发给双方") { room.resendInterrupted() }.buttonStyle(.link).font(.callout)
+            ForEach(room.interruptedTargets, id: \.self) { target in
+              Button("仅 \(target.rawValue)") { room.resendInterrupted([target]) }
+                .buttonStyle(.link).font(.callout)
+            }
           }
+          dismissNotice(room.dismissInterrupted)
         }
-        Button {
-          room.dismissInterrupted()
-        } label: {
-          Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle())
-        }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
       }
     } else if !room.notice.isEmpty {
-      HStack(spacing: 8) {
-        Text(room.notice).font(.callout).foregroundStyle(.secondary)
-        Button {
-          room.notice = ""
-        } label: {
-          Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary).frame(width: 20, height: 20).contentShape(Rectangle())
-        }.buttonStyle(.plain).help("忽略提示").accessibilityLabel("忽略提示")
+      floatingPill {
+        HStack(spacing: 8) {
+          Text(room.notice).font(.callout).foregroundStyle(.secondary)
+          dismissNotice { room.notice = "" }
+        }
       }
     }
   }
@@ -1466,8 +1765,6 @@ private struct RoomComposer: View {
     _ target: Participant?, selected: Bool
   ) -> some View {
     let title = target?.rawValue ?? "全部"
-    let ring: Color? =
-      target == .gpt ? .blue : (target == .gemini ? .purple : nil)
     let tip =
       target.map { model in
         "仅发给 \(model.rawValue)" + (room.pending[model] != nil ? "（正在回复）" : "")
@@ -1490,20 +1787,9 @@ private struct RoomComposer: View {
             .frame(height: 30)
         }
       }
-      .background {
-        if selected {
-          Capsule().fill(paper)
-            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-            .overlay(
-              Capsule().strokeBorder(
-                ring.map { $0.opacity(0.45) } ?? Color.primary.opacity(0.08),
-                lineWidth: ring == nil ? 1 : 1.25
-              )
-            )
-        }
-      }
       .contentShape(Capsule())
     }.buttonStyle(.plain)
+      .slidingSegment(target)
       .accessibilityLabel("发送给 " + title)
       .accessibilityAddTraits(selected ? .isSelected : [])
       .help(tip)
@@ -1511,16 +1797,16 @@ private struct RoomComposer: View {
   private var recipientPicker: some View {
     let explicit = room.explicitRecipients
     let single = explicit.count == 1 ? explicit.first : nil
-    return HStack(spacing: 2) {
+    let ring = single?.accentColor
+    return SlidingCapsuleTrack(
+      selection: single, padding: 3, height: composerHeaderHeight, floating: true,
+      thumbBorder: ring.map { $0.opacity(0.45) } ?? Color.primary.opacity(0.08),
+      thumbBorderWidth: ring == nil ? 1 : 1.25
+    ) {
       recipientSegment(nil, selected: single == nil)
       recipientSegment(.gpt, selected: single == .gpt)
       recipientSegment(.gemini, selected: single == .gemini)
     }
-    .padding(3)
-    .frame(height: composerHeaderHeight)
-    .background(Color.primary.opacity(0.055), in: Capsule())
-    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: single)
   }
   private var sendKey: some View {
     let enabled = room.canSend
@@ -1583,32 +1869,19 @@ private struct RoomComposer: View {
     editing = true
   }
 
-  private func sharingSegment(
-    _ title: String, selected: Bool, accent: Color? = nil, hint: String, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
+  private func sharingSegment(_ title: String, value: Bool, hint: String) -> some View {
+    let selected = room.discussion.sharing == value
+    return Button {
+      setSharing(value)
+    } label: {
       Text(title)
         .font(.system(size: 13, weight: selected ? .medium : .regular))
         .foregroundStyle(selected ? Color.primary : Color.secondary)
         .padding(.horizontal, 11)
         .frame(height: 30)
-        .background {
-          if selected {
-            Capsule().fill(paper)
-              .overlay {
-                if let accent { Capsule().fill(accent.opacity(0.10)) }
-              }
-              .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-              .overlay(
-                Capsule().strokeBorder(
-                  accent.map { $0.opacity(0.55) } ?? Color.primary.opacity(0.08),
-                  lineWidth: accent == nil ? 1 : 1.25
-                )
-              )
-          }
-        }
         .contentShape(Capsule())
     }.buttonStyle(.plain)
+      .slidingSegment(value)
       .accessibilityLabel(title)
       .accessibilityAddTraits(selected ? .isSelected : [])
       .help(hint)
@@ -1616,19 +1889,19 @@ private struct RoomComposer: View {
 
   private var sharingSwitch: some View {
     let on = room.discussion.sharing
-    return HStack(spacing: 2) {
-      sharingSegment("共享", selected: on,
-        hint: "共享对话记录，两位模型可以看到彼此的回答。右键可预览共享记录。") { setSharing(true) }
-      sharingSegment("隔离", selected: !on, accent: .orange,
-        hint: "隔离对话记录，提问时不附带另一方的消息。切回共享后下次提问会补发。") { setSharing(false) }
+    return SlidingCapsuleTrack(
+      selection: on, padding: 3, height: composerHeaderHeight, floating: true,
+      trackFill: on ? Color.primary.opacity(0.055) : Color.orange.opacity(0.07),
+      trackBorder: on ? Color.primary.opacity(0.08) : Color.orange.opacity(0.20),
+      thumbTint: on ? nil : .orange,
+      thumbBorder: on ? Color.primary.opacity(0.08) : Color.orange.opacity(0.55),
+      thumbBorderWidth: on ? 1 : 1.25
+    ) {
+      sharingSegment("共享", value: true,
+        hint: "共享对话记录，两位模型可以看到彼此的回答。右键可预览共享记录。")
+      sharingSegment("隔离", value: false,
+        hint: "隔离对话记录，提问时不附带另一方的消息。切回共享后下次提问会补发。")
     }
-    .padding(3)
-    .frame(height: composerHeaderHeight)
-    .background(on ? Color.primary.opacity(0.055) : Color.orange.opacity(0.07), in: Capsule())
-    .overlay(
-      Capsule().strokeBorder(on ? Color.primary.opacity(0.08) : Color.orange.opacity(0.20))
-    )
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: on)
     .popover(isPresented: $previewing, arrowEdge: .bottom) {
       SharingPreview(discussion: room.discussion,
         target: room.explicitRecipients == [.gemini] ? .gemini : .gpt)
@@ -1638,12 +1911,26 @@ private struct RoomComposer: View {
       Button("共享预览…") { previewing = true }
     }
   }
+  private var latestButton: some View {
+    TranscriptJumpButton(icon: "arrow.down", title: "回到最新消息") {
+      scrollState.requestLatest()
+    }
+    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+  }
   private var composerHeader: some View {
-    HStack(spacing: 10) {
+    let centered = headerWidth == 0 || headerWidth >= 520
+    return HStack(spacing: 10) {
       sharingSwitch
       recipientPicker
       Spacer(minLength: 0)
-    }.padding(.horizontal, 4)
+      if !centered, !scrollState.following { latestButton }
+    }
+    .padding(.horizontal, 4)
+    .overlay(alignment: .center) {
+      if centered, !scrollState.following { latestButton }
+    }
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: scrollState.following)
   }
   private var attachButton: some View {
     Button {
@@ -1689,19 +1976,26 @@ private struct RoomComposer: View {
     }
   }
 
+  private func floatingPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    content().padding(.horizontal, 12).padding(.vertical, 6).floatingCapsule()
+  }
+
   private var composer: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      statusBar.padding(.horizontal, 5)
+    let boxShape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+    return VStack(alignment: .leading, spacing: 10) {
+      statusBar
       if let model = room.waitingForChoice,
         let request = room.pending[model]?.choice
       {
         ChoiceCard(room: room, model: model, request: request).id(request.prompt.id)
       }
       if !room.fileProblem.isEmpty {
-        HStack {
-          Text(room.fileProblem).font(.callout).foregroundStyle(.red)
-          Button { room.fileProblem = "" } label: { Image(systemName: "xmark") }
-            .buttonStyle(.plain).accessibilityLabel("关闭附件提示")
+        floatingPill {
+          HStack {
+            Text(room.fileProblem).font(.callout).foregroundStyle(.red)
+            Button { room.fileProblem = "" } label: { Image(systemName: "xmark") }
+              .buttonStyle(.plain).accessibilityLabel("关闭附件提示")
+          }
         }
       }
       if room.loadingFiles > 0 { ProgressView().controlSize(.small) }
@@ -1737,46 +2031,45 @@ private struct RoomComposer: View {
         }
         .padding(10).padding(.top, 4)
         .background {
-          let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
-          shape.fill(paper)
+          boxShape.fill(paper)
             .overlay {
               if isolated {
-                shape.fill(Color.orange.opacity(scheme == .dark ? 0.065 : 0.032))
+                boxShape.fill(Color.orange.opacity(scheme == .dark ? 0.065 : 0.032))
               }
             }
             .shadow(
               color: isolated
-                ? Color.orange.opacity(scheme == .dark ? 0.16 : 0.12)
-                : .black.opacity(0.065),
-              radius: 14, y: 2)
+                ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.15)
+                : .black.opacity(0.11),
+              radius: 18, y: 4)
             .overlay(
-              shape.strokeBorder(
+              boxShape.strokeBorder(
                 isolated
                   ? Color.orange.opacity(scheme == .dark ? 0.68 : 0.60)
-                  : Color.primary.opacity(0.10),
+                  : Color.primary.opacity(0.12),
                 lineWidth: isolated ? 1.75 : 1
               )
             )
             .onTapGesture { editing = true }
         }
+        .contentShape(boxShape)
+        .onDrop(of: [UTType.fileURL, .image], isTargeted: $dropping) { providers in
+          editing = true
+          return room.dropAttachments(providers)
+        }
+        .overlay {
+          if dropping {
+            boxShape.stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+          }
+        }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isolated)
       }
       .overlay(alignment: .topLeading) { candidates }
     }
-    .contentShape(Rectangle())
-    .onDrop(of: [UTType.fileURL, .image], isTargeted: $dropping) { providers in
-      editing = true
-      return room.dropAttachments(providers)
-    }
-    .overlay {
-      if dropping {
-        RoundedRectangle(cornerRadius: 19).stroke(Color.accentColor, lineWidth: 2)
-          .allowsHitTesting(false)
-      }
-    }
-    .conversationWidth()
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, cardOuterInset)
     .padding(.bottom, 16).padding(.top, 6)
-    .modifier(TranscriptScrollerInset(coversTranscript: true))
+    .modifier(TranscriptScrollerInset())
   }
   private func focusComposer() {
     editing = true
@@ -1794,10 +2087,6 @@ private struct RoomComposer: View {
     composer
       .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }
       .onAppear { editing = true }
-      .onRelayCommand { action in
-        if action == .sharing { setSharing(!room.discussion.sharing) }
-        if action == .preview { previewing.toggle() }
-      }
       .onChange(of: room.focusDraft) { _, requested in
         if requested {
           room.focusDraft = false
@@ -1821,8 +2110,7 @@ private struct RoomComposer: View {
 struct RoomView: View {
   let room: Room
   let resizing: Bool
-  @State private var composerHeight: CGFloat = 0
-  private var paper: Color { Color(nsColor: .textBackgroundColor) }
+  @State private var scrollState = TranscriptScrollState()
 
   private var empty: some View {
     VStack(spacing: 16) {
@@ -1839,13 +2127,13 @@ struct RoomView: View {
   var body: some View {
     ZStack(alignment: .bottom) {
       if room.discussion.lines.isEmpty {
-        empty.padding(.bottom, composerHeight)
+        empty.padding(.bottom, scrollState.composerHeight)
       } else {
         TranscriptViewport(resizing: resizing,
-          content: RoomTranscript(composerHeight: composerHeight, room: room))
+          content: RoomTranscript(room: room, scrollState: scrollState))
       }
-      RoomComposer(room: room) { height in
-        if abs(composerHeight - height) > 0.5 { composerHeight = height }
+      RoomComposer(room: room, scrollState: scrollState) { height in
+        scrollState.setComposerHeight(height)
       }
     }.background(paper)
   }

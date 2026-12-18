@@ -115,6 +115,25 @@ private struct ModelPopup: NSViewRepresentable {
     field.isEnabled = titles.count > 1
   }
 }
+private enum ModelCatalogCache {
+  private static let lock = NSLock()
+  private static var entries = [Participant: (options: [ModelOption], at: Date)]()
+  private static let ttl: TimeInterval = 600
+
+  static func get(_ target: Participant) -> [ModelOption]? {
+    lock.withLock {
+      guard let hit = entries[target], Date().timeIntervalSince(hit.at) < ttl else { return nil }
+      return hit.options
+    }
+  }
+  static func set(_ target: Participant, _ options: [ModelOption]) {
+    lock.withLock { entries[target] = (options, Date()) }
+  }
+  static func clear(_ target: Participant) {
+    _ = lock.withLock { entries.removeValue(forKey: target) }
+  }
+}
+
 private struct ModelRow: View {
   let target: Participant
   let current: ModelOption?
@@ -124,8 +143,29 @@ private struct ModelRow: View {
   @State private var loading = false
   var reveal: () -> Void = {}
 
-  private func load() {
-    guard !loading, options.isEmpty else { return }
+  private func applyLoaded(_ list: [ModelOption]) {
+    options = list
+    if let current {
+      // Never replace a saved option silently if the catalogue changed.
+      choice = list.first { $0.key == current.key }
+    } else {
+      let key = target == .gpt ? "freshGPT" : "freshGemini"
+      let preferred = UserDefaults.standard.string(forKey: key)
+      let saved = list.first { $0.key == preferred }
+      if preferred != nil && saved == nil { reveal() }
+      choice = saved ?? list.first {
+        $0.name == list.first?.name && $0.effort == "high"
+      } ?? list.first
+    }
+  }
+
+  private func load(force: Bool = false) {
+    guard !loading, force || options.isEmpty else { return }
+    if !force, let cached = ModelCatalogCache.get(target), !cached.isEmpty {
+      applyLoaded(cached)
+      return
+    }
+    if force { ModelCatalogCache.clear(target) }
     loading = true
     problem = ""
     DispatchQueue.global(qos: .userInitiated).async {
@@ -138,19 +178,8 @@ private struct ModelRow: View {
         loading = false
         switch result {
         case .success(let list):
-          options = list
-          if let current {
-            // Never replace a saved option silently if the catalogue changed.
-            choice = list.first { $0.key == current.key }
-          } else {
-            let key = target == .gpt ? "freshGPT" : "freshGemini"
-            let preferred = UserDefaults.standard.string(forKey: key)
-            let saved = list.first { $0.key == preferred }
-            if preferred != nil && saved == nil { reveal() }
-            choice = saved ?? list.first {
-              $0.name == list.first?.name && $0.effort == "high"
-            } ?? list.first
-          }
+          ModelCatalogCache.set(target, list)
+          applyLoaded(list)
         case .failure(let error):
           problem = (error as? Fail)?.description ?? error.localizedDescription
           reveal()
@@ -171,7 +200,7 @@ private struct ModelRow: View {
         Text(current.map { $0.detail + "（保留）" } ?? problem)
           .foregroundStyle(.secondary).lineLimit(1).help(problem)
         Spacer()
-        Button("重新读取", action: load)
+        Button("重新读取") { load(force: true) }
       } else if !options.isEmpty {
         let unavailable = "保留原设置 · " + (current?.detail ?? "")
         ModelPopup(titles: choice == nil ? [unavailable] + names : names,
@@ -182,11 +211,9 @@ private struct ModelRow: View {
         }.frame(maxWidth: .infinity)
         if let choice {
           let levels = options.filter { $0.name == choice.name }
-          ModelPopup(
-            titles: levels.map { $0.level.isEmpty ? "默认" : $0.level },
-            selection: choice.level.isEmpty ? "默认" : choice.level
-          ) { level in
-            self.choice = levels.first { ($0.level.isEmpty ? "默认" : $0.level) == level }
+          let label: (ModelOption) -> String = { $0.level.isEmpty ? "默认" : $0.level }
+          ModelPopup(titles: levels.map(label), selection: label(choice)) { level in
+            self.choice = levels.first { label($0) == level }
           }.frame(width: 132)
         } else {
           Text("原选项不可用").foregroundStyle(.secondary).frame(width: 132)
@@ -196,7 +223,7 @@ private struct ModelRow: View {
         Text("正在读取可用模型…").foregroundStyle(.secondary)
         Spacer()
       }
-    }.controlSize(.large).frame(height: 38).onAppear(perform: load)
+    }.controlSize(.large).frame(height: 38).onAppear { load() }
   }
 }
 
@@ -270,7 +297,7 @@ enum RecentFolders {
   private static let legacyKey = "freshFolder"
   static let limit = 5
 
-  private static func exists(_ url: URL) -> Bool {
+  static func exists(_ url: URL) -> Bool {
     var dir: ObjCBool = false
     return FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) && dir.boolValue
   }
@@ -289,7 +316,20 @@ enum RecentFolders {
 
   static func suggestions(from entries: [GroupHistory.Entry], defaults: UserDefaults = .standard) -> [URL] {
     let fromHistory = entries.sorted { $0.date > $1.date }.flatMap(\.folders)
-    return Array(projectFolders(load(defaults) + fromHistory).filter(exists).prefix(limit))
+    var seenRaw = Set<String>()
+    var seenResolved = Set<String>()
+    var result = [URL]()
+    result.reserveCapacity(limit)
+    for url in load(defaults) + fromHistory {
+      guard url.isFileURL else { continue }
+      let standardized = url.standardizedFileURL
+      guard seenRaw.insert(standardized.path).inserted else { continue }
+      let resolved = standardized.resolvingSymlinksInPath()
+      guard seenResolved.insert(resolved.path).inserted, exists(resolved) else { continue }
+      result.append(resolved)
+      if result.count == limit { break }
+    }
+    return result
   }
 }
 
@@ -422,11 +462,7 @@ struct IndependentSetup: View {
         Button("取消") { finish(nil) }.keyboardShortcut(.cancelAction)
         Button("开始对话") {
           guard let directory = folders.first, let gpt, let gemini else { return }
-          let valid = folders.filter { url in
-            var folder: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &folder)
-              && folder.boolValue
-          }
+          let valid = folders.filter(RecentFolders.exists)
           guard valid.count == folders.count else {
             folders = valid
             ask("文件夹不可用", "已移除找不到的文件夹，请重新核对。")
@@ -471,11 +507,13 @@ extension Room {
     let prior = q.followUpTo.map { anchor in
       discussion.lines.filter { $0.id == anchor || $0.followUpTo == anchor }
     }
+    var recordedFirstReply = false
     job.onPreview = { [weak self] text in
       guard let self, let active = self.pending[target], active.token == slot.token, active.paused == nil else { return }
       let preview = prior.map { FollowUp.delta(text, after: $0, streaming: true) } ?? text
       active.preview = preview
-      if q.followUpTo == nil && !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if !recordedFirstReply && q.followUpTo == nil && preview.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+        recordedFirstReply = true
         self.recordFirstReply(target, for: q.line.id)
       }
     }
@@ -523,6 +561,20 @@ extension Room {
         switch result {
         case .success(let text):
           self.finish(q, reply: text.trimmingCharacters(in: .newlines), context: job.activity.context, files: job.files)
+          CLIJob.prewarm(for: target, config: config)
+          if target == .gemini, let sample = job.activity.context, sample.compactionLimit == nil,
+            let session = self.sessions[.gemini],
+            let lineID = self.discussion.lines.last(where: {
+              $0.questionID == q.line.id && $0.speaker == target.rawValue
+            })?.id
+          {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) { [weak self] in
+              guard let limit = GeminiContext.limit(session: session, sample: sample, latest: true) else { return }
+              DispatchQueue.main.async { [weak self] in
+                self?.setCompactionLimit(limit, for: lineID)
+              }
+            }
+          }
         case .failure(let failure as CLIJob.ResumeFailure):
           self.pending[target]?.resumeFailure = failure
           self.pause(target, "未发送。" + failure.message)
@@ -555,14 +607,14 @@ extension Room {
     }
   }
   func skipQuestion(_ model: Participant, _ request: ChoiceWait) {
-    guard pending[model]?.choice === request else { return }
     submitChoice(model, request, [])
   }
   func respond(_ model: Participant, _ request: ChoiceWait, _ answers: [String]) {
-    guard let active = pending[model]?.choice, active === request, !answers.isEmpty else { return }
+    guard !answers.isEmpty else { return }
     submitChoice(model, request, answers)
   }
   private func submitChoice(_ model: Participant, _ request: ChoiceWait, _ answers: [String]) {
+    guard pending[model]?.choice === request else { return }
     pending[model]?.choice = nil
     pending[model]?.phase = .waiting
     lastActivity = Date()

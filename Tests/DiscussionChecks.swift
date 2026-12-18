@@ -477,10 +477,6 @@ do {
   check(ResponseGroup.adjacentQuestion(rows, from: .message(a[0].line.id), forward: false) == nil, "首问不循环")
 }
 
-check(!ReplyStart.canJump(height: 800, visibleTop: -10), "回答在下方时不显示回到开头")
-check(!ReplyStart.canJump(height: 800, visibleTop: 20), "标题仍可见时隐藏上箭头")
-check(ReplyStart.canJump(height: 800, visibleTop: 320), "阅读中段时可跳回回答开头")
-check(!ReplyStart.canJump(height: 800, visibleTop: 780), "只剩底栏时不跳到上一条回答")
 let notebook = NSSize(width: 1470, height: 923)
 check(ReadingWindow.discussion.initialSize(notebook) == notebook, "笔记本完整可用区域")
 check(ReadingWindow.discussion.initialSize(.init(width: 2560, height: 1400)).width == 2304, "外接屏比例")
@@ -1111,29 +1107,14 @@ do {
   let cachedSecond = ReplyMarkdown.cached(longReply)
   check(cachedFirst.count == cachedSecond.count && cachedFirst.count == ReplyMarkdown(longReply).parts.count,
     "Markdown 解析缓存结果与直接解析一致")
-  let tracker = ReplyStartTracker()
-  let firstRow = UUID()
-  let secondRow = UUID()
-  tracker.update(firstRow, value: 120)
-  check(tracker.target == 120, "记录当前跨顶部的回答起点")
-  tracker.update(secondRow, value: 360)
-  check(tracker.target == 360, "多条重叠时保留最靠下的回答起点")
-  tracker.update(secondRow, value: nil)
-  check(tracker.target == 120, "清除离开视口的回答后回退到剩余项")
-  tracker.update(firstRow, value: nil)
-  check(tracker.target == nil, "全部离开后隐藏返回开头按钮")
-
   let scrollState = TranscriptScrollState()
   let replyA = UUID()
-  let replyB = UUID()
-  scrollState.registerReply(replyA, frame: CGRect(x: 0, y: 100, width: 600, height: 500))
-  scrollState.registerReply(replyB, frame: CGRect(x: 0, y: 650, width: 600, height: 500))
+  scrollState.updateVisibleTop(20)
+  check(!scrollState.scrolledDown, "靠近顶部时不显示回到顶部按钮")
   scrollState.updateVisibleTop(180)
-  check(scrollState.replyStart.target == 100, "静态帧缓存按当前滚动偏移计算回答起点")
-  scrollState.updateVisibleTop(720)
-  check(scrollState.replyStart.target == 650, "滚动进入下一条回答后切换起点")
+  check(scrollState.scrolledDown, "向下滚动后显示回到顶部按钮")
   scrollState.updateVisibleTop(0)
-  check(scrollState.replyStart.target == nil, "滚回顶部后隐藏回答起点按钮")
+  check(!scrollState.scrolledDown, "滚回顶部后隐藏回到顶部按钮")
   let rowID = ResponseGroup.ID.message(replyA)
   scrollState.rowFrames[rowID] = CGRect(x: 0, y: 200, width: 600, height: 300)
   check(scrollState.readingPosition(at: 250) == ReadingPosition(row: rowID, offset: 50),
@@ -1225,4 +1206,79 @@ do {
   check(history.active == nil, "全部归档后清空当前选中")
   history.forget(older.id)
   history.forget(newer.id)
+
+  // Dual-reply single-card switching, unseen indicator, jump lookup, and viewport selection
+  let switchRoom = makeRoom()
+  let dualQs = switchRoom.discussion.begin(Participant.allCases, "双答测试", explicit: false)
+  let qID = dualQs[0].line.id
+  for q in dualQs { switchRoom.pending[q.target] = Pending(question: q) }
+  var dualRows = ResponseGroup.make(switchRoom.discussion.lines, pending: switchRoom.pending)
+  let liveGroup = dualRows.last!
+  check(liveGroup.isDual && switchRoom.activeReply(in: liveGroup) == .gpt,
+    "双答默认展示左侧 GPT，避免中途自动跳切")
+  switchRoom.finish(dualQs[1], reply: "Gemini 先完成")
+  check(switchRoom.hasUnseenReply(.gemini, for: qID) && !switchRoom.hasUnseenReply(.gpt, for: qID),
+    "后台另一方先完成时在切换标签上标记未读")
+  dualRows = ResponseGroup.make(switchRoom.discussion.lines, pending: switchRoom.pending)
+  check(switchRoom.activeReply(in: dualRows.last!) == .gpt, "另一方完成不抢切当前正在看的模型")
+  switchRoom.selectReply(.gemini, for: qID)
+  check(switchRoom.activeReply(in: dualRows.last!) == .gemini && !switchRoom.hasUnseenReply(.gemini, for: qID),
+    "切换到 Gemini 后清除该侧未读提示")
+  switchRoom.finish(dualQs[0], reply: "GPT 后完成")
+  check(switchRoom.hasUnseenReply(.gpt, for: qID), "正在看 Gemini 时 GPT 完成则标记 GPT 未读")
+  dualRows = ResponseGroup.make(switchRoom.discussion.lines)
+  let completedGroup = dualRows.last!
+  let gptReplyID = completedGroup.answer(.gpt)!.id
+  let geminiReplyID = completedGroup.answer(.gemini)!.id
+  check(completedGroup.participant(for: gptReplyID) == .gpt && completedGroup.participant(for: geminiReplyID) == .gemini,
+    "可根据回答 ID 识别所属模型以支持搜索和引用自动切页")
+
+  // Follow-up addition on hidden peer marks unseen and resolves participant
+  let followQ = Question(
+    target: .gpt, marker: "m", text: "跟进", body: "跟进", shared: [],
+    line: dualQs[0].line, parallel: true, images: [], followUpTo: gptReplyID)
+  switchRoom.selectReply(.gemini, for: qID)
+  switchRoom.clearUnseenReply(.gpt, for: qID)
+  switchRoom.finish(followQ, reply: "GPT 补充进展")
+  dualRows = ResponseGroup.make(switchRoom.discussion.lines)
+  let addedID = dualRows.last!.additions[.gpt]!.last!.id
+  check(switchRoom.hasUnseenReply(.gpt, for: qID) && dualRows.last!.participant(for: addedID) == .gpt,
+    "隐藏侧收到定时跟进补充后标记未读并可定位到对应模型")
+
+  // Single-reply turn has no switcher and no unseen peer badge
+  let singleQ = switchRoom.discussion.begin([.gemini], "单问测试")[0]
+  switchRoom.pending[.gemini] = Pending(question: singleQ)
+  switchRoom.finish(singleQ, reply: "单问回答")
+  let allRows = ResponseGroup.make(switchRoom.discussion.lines)
+  let singleGroup = allRows.last!
+  check(!singleGroup.isDual && switchRoom.activeReply(in: singleGroup) == .gemini
+    && !switchRoom.hasUnseenReply(.gemini, for: singleQ.line.id),
+    "单问轮次不视为双答且不产生未读切换点")
+  let turns = switchRoom.discussion.turnNumbers()
+  check(turns[qID] == 1 && turns[singleQ.line.id] == 2, "每轮提问均能取到与提示词一致的轮次号")
+  check(allRows.last!.hasTurnNumber, "回答分组预计算父问题轮次标记，避免每行扫描历史")
+
+  // Incremental streaming splitter matches full split across chunked updates and resets
+  let inc = StreamingMarkdown.Incremental()
+  let streamChunks = [
+    "第一段开头",
+    "第一段开头，继续写。\n\n## 二级标题",
+    "第一段开头，继续写。\n\n## 二级标题\n```swift\nlet x = 1",
+    "第一段开头，继续写。\n\n## 二级标题\n```swift\nlet x = 1\n```\n$$\na+b=c\n$$\n收尾段落",
+  ]
+  for chunk in streamChunks {
+    check(inc.split(chunk) == StreamingMarkdown.split(chunk), "增量流式切分结果与全量切分完全一致")
+  }
+  check(inc.split("重置后的新内容") == StreamingMarkdown.split("重置后的新内容"), "流式正文重置时增量切分自动回退重算")
+  check(StreamingMarkdown.hasTable("| A | B |\n| --- | --- |\n| 1 | 2 |"), "识别流式表格尾段以走轻量文本渲染")
+
+  // ReplyMarkdown.cached caches parsed AttributedString on repeated mounts
+  let cachedParts = ReplyMarkdown.cached("**加粗**与`代码`")
+  if case let .markdown(markup, parser) = cachedParts.first {
+    let firstAttr = MainActor.assumeIsolated { parser.attributedString(for: markup) }
+    let secondAttr = MainActor.assumeIsolated { parser.attributedString(for: markup) }
+    check(firstAttr == secondAttr && String(firstAttr.characters) == "加粗与代码", "缓存的 Markdown 解析器复用已构建的 AttributedString")
+  } else {
+    check(false, "缓存 Markdown 应包含 markdown 分段")
+  }
 }

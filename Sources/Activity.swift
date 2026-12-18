@@ -81,7 +81,7 @@ struct ContextSample: Codable, Equatable {
 
 struct RunReport: Codable {
   let seconds: TimeInterval
-  let context: ContextSample?
+  var context: ContextSample?
 
   static func time(_ seconds: TimeInterval) -> String {
     let total = Int(max(0, seconds))
@@ -175,15 +175,16 @@ struct ReplyDetails: View {
   let context: ContextSample?
   let room: Room
   let line: DiscussionLine
+  var questionHasTurnNumber = true
   @Environment(\.messageHover) private var hover
   private var hovered: Bool { hover?.hovered ?? false }
   @State private var minutes = "60"
   private var scheduled: FollowUp? { room.followUps.first { $0.answer == line.id } }
   private var canSchedule: Bool {
-    guard let model = Participant(rawValue: line.speaker),
-      room.sessions[model] != nil, let id = line.questionID,
-      room.pending[model]?.question.followUpTo != line.id else { return false }
-    return room.discussion.lines.contains { $0.id == id && $0.turnNumber != nil }
+    questionHasTurnNumber && line.questionID != nil
+      && Participant(rawValue: line.speaker).map {
+        room.sessions[$0] != nil && room.pending[$0]?.question.followUpTo != line.id
+      } == true
   }
   @State private var visible = false
   private var parsedMinutes: Int? {
@@ -196,14 +197,12 @@ struct ReplyDetails: View {
     room.scheduleFollowUp(line, at: Date().addingTimeInterval(Double(n) * 60))
     visible = false
   }
-  private func value(_ label: String, _ amount: Int?) -> some View {
-    Group {
-      if let amount {
-        HStack {
-          Text(label).foregroundStyle(.secondary)
-          Spacer()
-          Text(amount.formatted())
-        }
+  @ViewBuilder private func value(_ label: String, _ amount: Int?) -> some View {
+    if let amount {
+      HStack {
+        Text(label).foregroundStyle(.secondary)
+        Spacer()
+        Text(amount.formatted())
       }
     }
   }
@@ -315,6 +314,26 @@ private struct RecentActivities: View {
   }
 }
 
+extension NSView {
+  func syncOpacityPulse(active: Bool, key: String, toValue: Float, duration: CFTimeInterval) {
+    guard let layer else { return }
+    if active, window != nil {
+      guard layer.animation(forKey: key) == nil else { return }
+      let pulse = CABasicAnimation(keyPath: "opacity")
+      pulse.fromValue = 1.0
+      pulse.toValue = toValue
+      pulse.duration = duration
+      pulse.autoreverses = true
+      pulse.repeatCount = .infinity
+      pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      pulse.isRemovedOnCompletion = false
+      layer.add(pulse, forKey: key)
+    } else {
+      layer.removeAnimation(forKey: key)
+    }
+  }
+}
+
 // Drive the pulse in Core Animation so a live reply never ticks SwiftUI's
 // full-transcript ViewGraph at display refresh rate.
 private struct PulsingPhaseIcon: NSViewRepresentable {
@@ -345,33 +364,13 @@ private struct PulsingPhaseIcon: NSViewRepresentable {
       }
       if shouldAnimate != animating {
         shouldAnimate = animating
-        syncAnimation()
+        syncOpacityPulse(active: shouldAnimate, key: Self.pulseKey, toValue: 0.28, duration: 0.75)
       }
     }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      syncAnimation()
-    }
-
-    private func syncAnimation() {
-      wantsLayer = true
-      guard let layer else { return }
-      if shouldAnimate, window != nil {
-        if layer.animation(forKey: Self.pulseKey) == nil {
-          let pulse = CABasicAnimation(keyPath: "opacity")
-          pulse.fromValue = 1.0
-          pulse.toValue = 0.28
-          pulse.duration = 0.75
-          pulse.autoreverses = true
-          pulse.repeatCount = .infinity
-          pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-          pulse.isRemovedOnCompletion = false
-          layer.add(pulse, forKey: Self.pulseKey)
-        }
-      } else {
-        layer.removeAnimation(forKey: Self.pulseKey)
-      }
+      syncOpacityPulse(active: shouldAnimate, key: Self.pulseKey, toValue: 0.28, duration: 0.75)
     }
   }
 
@@ -415,10 +414,6 @@ private struct ElapsedTimeLabel: NSViewRepresentable {
       super.init(frame: frameRect)
       label.font = .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
       label.textColor = .secondaryLabelColor
-      label.isBordered = false
-      label.drawsBackground = false
-      label.isEditable = false
-      label.isSelectable = false
       label.lineBreakMode = .byClipping
       label.usesSingleLineMode = true
       addSubview(label)
@@ -506,6 +501,7 @@ struct LiveActivity: View {
   let room: Room
   let model: Participant
   let slot: Pending
+  var showHeader = true
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var active: Bool { room.pending[model]?.token == slot.token }
@@ -513,14 +509,14 @@ struct LiveActivity: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if slot.question.followUpTo == nil {
-        ReplyHeader(model: model, setting: slot.setting)
+        if showHeader { ReplyHeader(model: model, setting: slot.setting) }
       } else {
         Label("定时跟进", systemImage: "alarm").font(.callout).foregroundStyle(.secondary)
       }
-      if slot.paused == nil, !slot.pastActivities.isEmpty {
-        RecentActivities(steps: slot.pastActivities).id(slot.token)
-      }
       if slot.paused == nil {
+        if !slot.pastActivities.isEmpty {
+          RecentActivities(steps: slot.pastActivities).id(slot.token)
+        }
         StreamingBody(slot: slot)
       }
       Group {

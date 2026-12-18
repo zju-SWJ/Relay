@@ -40,39 +40,16 @@ struct Chord: Codable, Equatable {
     else { return nil }
     return Chord(code, mods, label)
   }
-  func conflict() -> String? {
-    let c = self
-    var symbols: Unmanaged<CFArray>?
-    guard CopySymbolicHotKeys(&symbols) == noErr, let list = symbols?.takeRetainedValue() as? [JSON]
-    else { return "暂时无法核对系统快捷键。" }
-
-    if list.contains(where: {
-      ($0["kHISymbolicHotKeyEnabled"] as? Bool) == true
-        && ($0["kHISymbolicHotKeyCode"] as? UInt32) == c.key
-        && ($0["kHISymbolicHotKeyModifiers"] as? UInt32) == c.mods
-    }) {
-      return "\(c.title) 已用于 macOS 系统操作。"
-    }
-    var test: EventHotKeyRef?
-    let err = RegisterEventHotKey(
-      c.key, c.mods, EventHotKeyID(signature: 0x5254_4553, id: 17), GetApplicationEventTarget(),
-      UInt32(kEventHotKeyExclusive), &test)
-    guard err == noErr, let test else { return "无法注册 \(c.title)，可能已被其他应用占用。" }
-    UnregisterEventHotKey(test)
-    return nil
-  }
 }
 
 enum RelayAction: String, CaseIterable, Identifiable {
   case newChat, search, sidebar
-  case previous, next, replyStart, latest
-  case quote, sharing, preview
+  case previous, next, quote
 
   var id: Self { self }
   static let sections: [(String, [Self])] = [
     ("对话", [.newChat, .search, .sidebar]),
-    ("阅读", [.previous, .next, .replyStart, .latest]),
-    ("协作", [.quote, .sharing, .preview]),
+    ("阅读", [.previous, .next, .quote]),
   ]
 
   var title: String {
@@ -82,11 +59,7 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .sidebar: "显示或隐藏侧边栏"
     case .previous: "上一问"
     case .next: "下一问"
-    case .replyStart: "回到当前回答开头"
-    case .latest: "回到最新消息"
     case .quote: "引用选中文字"
-    case .sharing: "切换共享"
-    case .preview: "共享预览"
     }
   }
 
@@ -97,11 +70,7 @@ enum RelayAction: String, CaseIterable, Identifiable {
     case .sidebar: Chord(kVK_ANSI_S, controlKey | cmdKey, "S")
     case .previous: Chord(kVK_ANSI_LeftBracket, cmdKey, "[")
     case .next: Chord(kVK_ANSI_RightBracket, cmdKey, "]")
-    case .replyStart: Chord(kVK_ANSI_LeftBracket, shiftKey | cmdKey, "[")
-    case .latest: Chord(kVK_ANSI_RightBracket, shiftKey | cmdKey, "]")
     case .quote: Chord(kVK_ANSI_R, shiftKey | cmdKey, "R")
-    case .sharing: Chord(kVK_ANSI_G, controlKey | cmdKey, "G")
-    case .preview: Chord(kVK_ANSI_P, shiftKey | cmdKey, "P")
     }
   }
 }
@@ -132,10 +101,29 @@ extension Chord {
 
 struct ShortcutMap: Equatable {
   private var overrides: [String: Chord] = [:]
+  private var lookup: [UInt64: RelayAction] = Self.buildLookup([:])
+
+  private static func pack(_ key: UInt32, _ mods: UInt32) -> UInt64 {
+    (UInt64(key) << 32) | UInt64(mods)
+  }
+
+  private static func buildLookup(_ overrides: [String: Chord]) -> [UInt64: RelayAction] {
+    var map = [UInt64: RelayAction](minimumCapacity: RelayAction.allCases.count)
+    for action in RelayAction.allCases {
+      let chord = overrides[action.rawValue] ?? action.standard
+      map[pack(chord.key, chord.mods)] = action
+    }
+    return map
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.overrides == rhs.overrides }
 
   subscript(action: RelayAction) -> Chord {
     get { overrides[action.rawValue] ?? action.standard }
-    set { overrides[action.rawValue] = newValue == action.standard ? nil : newValue }
+    set {
+      overrides[action.rawValue] = newValue == action.standard ? nil : newValue
+      lookup = Self.buildLookup(overrides)
+    }
   }
 
   static func load(_ defaults: UserDefaults = .standard) -> Self {
@@ -155,17 +143,13 @@ struct ShortcutMap: Equatable {
   }
 
   func workspaceAction(for chord: Chord) -> RelayAction? {
-    RelayAction.allCases.first { self[$0] == chord }
+    lookup[Self.pack(chord.key, chord.mods)]
   }
 
   func workspaceAction(for event: NSEvent) -> RelayAction? {
     let mods = Chord.modifiers(from: event.modifierFlags)
     guard mods != 0 else { return nil }
-    let code = UInt32(event.keyCode)
-    return RelayAction.allCases.first {
-      let binding = self[$0]
-      return binding.key == code && binding.mods == mods
-    }
+    return lookup[Self.pack(UInt32(event.keyCode), mods)]
   }
 
   func conflict(_ chord: Chord, for action: RelayAction) -> String? {
@@ -214,13 +198,6 @@ final class KeySettings: ObservableObject {
 
   func save() {
     guard recording == nil else { return }
-    for action in RelayAction.allCases where draft[action] != keyBindings[action] {
-      let chord = draft[action]
-      if let problem = draft.conflict(chord, for: action) {
-        warning = "「\(action.title)」\(problem)"
-        return
-      }
-    }
     do { try draft.save() } catch {
       warning = "未能保存快捷键。"
       return
@@ -228,7 +205,7 @@ final class KeySettings: ObservableObject {
     keyBindings = draft
     controls.rebuildMenu()
     installMainMenu()
-    status(ready)
+    status("Relay")
     NSApp.stopModal()
   }
 
@@ -260,16 +237,14 @@ struct KeyPanel: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
-          ForEach(RelayAction.sections, id: \.0) { title, actions in
-            VStack(alignment: .leading, spacing: 0) {
-              Text(title).font(.headline).foregroundStyle(.secondary).padding(.bottom, 4)
-              ForEach(actions) { row($0) }
-            }
+      VStack(alignment: .leading, spacing: 12) {
+        ForEach(RelayAction.sections, id: \.0) { title, actions in
+          VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.headline).foregroundStyle(.secondary).padding(.bottom, 4)
+            ForEach(actions) { row($0) }
           }
-        }.padding(.horizontal, 22).padding(.vertical, 14)
-      }.frame(height: min(424, (NSScreen.main?.visibleFrame.height ?? 720) - 158))
+        }
+      }.padding(.horizontal, 22).padding(.vertical, 14)
       Text(settings.warning.isEmpty
         ? (settings.recording == nil ? "点击右侧快捷键即可修改，保存后生效。" : "按下新的组合键，按 Esc 取消录制。")
         : settings.warning)

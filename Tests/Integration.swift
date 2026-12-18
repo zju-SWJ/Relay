@@ -42,8 +42,8 @@ do {
   panel.commandHandler = { received.append($0) }
   _ = panel.performKeyEquivalent(with: press(kVK_ANSI_F, "f"))
   check(panel.performKeyEquivalent(with: search) && received == [.search], "只有新键触发搜索")
-  panel.sendEvent(press(kVK_ANSI_G, "g", [.command, .control]))
-  check(received == [.search, .sharing], "直接派发按键只切换一次共享")
+  panel.sendEvent(press(kVK_ANSI_S, "s", [.command, .control]))
+  check(received == [.search, .sidebar], "直接派发按键只切换一次侧边栏")
   settings.reset()
   try settings.draft.save(defaults)
   check(ShortcutMap.load(defaults) == ShortcutMap(), "恢复全部默认快捷键")
@@ -1137,5 +1137,68 @@ do {
     && r.pending[.gemini]?.resumeFailure != nil,
     "连续 3 次认证失败后暂停并提供手动重试按钮")
   groups.forget(r.id)
+}
+do {
+  // Verify GPT follow-up turns proactively unarchive without a wasted failing thread/resume round-trip.
+  let hitsFile = base.appendingPathComponent("resume-archived-hits")
+  try? FileManager.default.removeItem(at: hitsFile)
+  try Data().write(to: releaseFile)
+  defer {
+    try? FileManager.default.removeItem(at: hitsFile)
+    try? FileManager.default.removeItem(at: releaseFile)
+  }
+  let r = Room(independent: mockConfig)
+  groups.select(r)
+  r.input = "@GPT 第一轮归档测试"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.sessions[.gpt] != nil }, "GPT 第一轮完成并归档")
+  r.input = "@GPT 第二轮主动取消归档"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.discussion.lines.count == 4 }, "GPT 第二轮恢复成功")
+  check(!FileManager.default.fileExists(atPath: hitsFile.path),
+    "已知归档的 GPT 线程续聊前主动取消归档，不再多发一次必然失败的 thread/resume")
+  groups.forget(r.id)
+}
+do {
+  // Async UI operations on unloaded rooms never block main and persist accurately.
+  let idle = Room(independent: IndependentConfig(directory: testRoot, gpt: cliGPT[0], gemini: cliGemini[0]))
+  idle.input = "异步操作测试对话"
+  groups.select(idle)
+  let other = Room(independent: IndependentConfig(directory: testRoot, gpt: cliGPT[0], gemini: cliGemini[0]))
+  other.input = "占位对话"
+  groups.select(other)
+  check(waitUntil { groups.rooms[idle.id] == nil }, "异步测试前置：后台对话已释放")
+
+  var loadedConfig: IndependentConfig?
+  groups.loadConfig(for: idle.id) { result in
+    if case .success(let cfg) = result { loadedConfig = cfg }
+  }
+  check(waitUntil { loadedConfig != nil } && loadedConfig?.gpt.key == cliGPT[0].key,
+    "loadConfig 异步读取未加载对话的模型配置")
+
+  var renamed = false
+  groups.renameAsync(idle.id, to: "新异步标题") { ok in renamed = ok }
+  check(groups.entries[idle.id]?.title == "新异步标题", "renameAsync 立即乐观更新侧栏标题")
+  check(waitUntil { renamed } && groups.rooms[idle.id] == nil, "renameAsync 异步落盘且不加载内存")
+
+  var archived = false
+  groups.setArchivedAsync(idle.id, true) { ok in archived = ok }
+  check(groups.entries[idle.id]?.archived == true, "setArchivedAsync 立即乐观更新归档状态")
+  check(waitUntil { archived }, "setArchivedAsync 异步落盘成功")
+
+  var modelsUpdated = false
+  groups.updateModelsAsync(idle.id, gpt: cliGPT[1], gemini: cliGemini[1]) { ok in modelsUpdated = ok }
+  check(waitUntil { modelsUpdated }, "updateModelsAsync 异步更新模型设置")
+  let verified = try groups.config(for: idle.id)
+  check(verified.gpt.key == cliGPT[1].key && verified.gemini.key == cliGemini[1].key,
+    "updateModelsAsync 落盘值正确")
+
+  var forgotten = false
+  let archivePath = groups.storage.file(idle.id).path
+  groups.forgetAsync(idle.id) { ok in forgotten = ok }
+  check(groups.entries[idle.id] == nil, "forgetAsync 立即从侧栏移除")
+  check(waitUntil { forgotten } && !FileManager.default.fileExists(atPath: archivePath),
+    "forgetAsync 异步删除磁盘记录")
+  groups.forget(other.id)
 }
 print("Relay passed \(count) checks")

@@ -8,11 +8,76 @@ private let previewOptions: [CFString: Any] = [
   kCGImageSourceCreateThumbnailFromImageAlways: true,
   kCGImageSourceCreateThumbnailWithTransform: true,
 ]
+private let thumbnailCache: NSCache<NSString, CGImage> = {
+  let cache = NSCache<NSString, CGImage>()
+  cache.countLimit = 128
+  cache.totalCostLimit = 32 * 1024 * 1024
+  return cache
+}()
+private let fileIconCache: NSCache<NSString, NSImage> = {
+  let cache = NSCache<NSString, NSImage>()
+  cache.countLimit = 256
+  return cache
+}()
+
+private func thumbnailCacheKey(_ url: URL, pixels: Int) -> NSString {
+  let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
+    .timeIntervalSinceReferenceDate) ?? 0
+  return "\(url.path)|\(mtime)|\(pixels)" as NSString
+}
+
+func cachedImagePreview(_ url: URL, pixels: Int) -> CGImage? {
+  thumbnailCache.object(forKey: thumbnailCacheKey(url, pixels: pixels))
+}
+
 func imagePreview(_ url: URL, pixels: Int) -> CGImage? {
+  let useCache = pixels <= 512
+  let key = useCache ? thumbnailCacheKey(url, pixels: pixels) : nil
+  if let key, let hit = thumbnailCache.object(forKey: key) { return hit }
   guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
   var options = previewOptions
   options[kCGImageSourceThumbnailMaxPixelSize] = pixels
-  return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+  guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+    return nil
+  }
+  if let key {
+    thumbnailCache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+  }
+  return image
+}
+
+private func cachedFileIcon(for url: URL) -> NSImage {
+  let ext = url.pathExtension.lowercased()
+  let key = (ext.isEmpty ? url.path : "ext:" + ext) as NSString
+  if let hit = fileIconCache.object(forKey: key) { return hit }
+  let icon = NSWorkspace.shared.icon(forFile: url.path)
+  fileIconCache.setObject(icon, forKey: key)
+  return icon
+}
+
+private func encodePNG(_ image: CGImage) -> Data? {
+  let out = NSMutableData()
+  guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+    return nil
+  }
+  CGImageDestinationAddImage(dest, image, nil)
+  guard CGImageDestinationFinalize(dest) else { return nil }
+  return out as Data
+}
+
+private func prepareImagePNG(_ data: Data) -> Data? {
+  guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+    CGImageSourceGetCount(source) > 0
+  else { return nil }
+  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+  let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+  if orientation == 1, let uti = CGImageSourceGetType(source) as String?, uti == UTType.png.identifier {
+    return data
+  }
+  guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, previewOptions as CFDictionary)
+    ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+  else { return nil }
+  return encodePNG(image)
 }
 
 func readableFile(_ url: URL) -> Bool {
@@ -36,8 +101,22 @@ extension Question {
     var parts: [JSON] = [["type": "text", "text": body]]
     for url in images {
       if gemini {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let uti = CGImageSourceGetType(source) as String?,
+          uti == UTType.png.identifier || uti == UTType.jpeg.identifier,
+          let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let w = props[kCGImagePropertyPixelWidth] as? Int,
+          let h = props[kCGImagePropertyPixelHeight] as? Int,
+          max(w, h) <= 4096,
+          ((props[kCGImagePropertyOrientation] as? Int) ?? 1) == 1,
+          let raw = try? Data(contentsOf: url), !raw.isEmpty
+        {
+          let mime = uti == UTType.jpeg.identifier ? "image/jpeg" : "image/png"
+          parts.append(["type": "image", "mimeType": mime, "data": raw.base64EncodedString()])
+          continue
+        }
         guard let image = imagePreview(url, pixels: 4096),
-          let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+          let data = encodePNG(image)
         else { throw Fail("无法读取图片 " + url.lastPathComponent) }
         parts.append(["type": "image", "mimeType": "image/png", "data": data.base64EncodedString()])
       } else {
@@ -64,24 +143,26 @@ extension Room {
     }
   }
 
-  func addImage(_ data: Data) {
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, previewOptions as CFDictionary)
-        ?? CGImageSourceCreateImageAtIndex(source, 0, nil),
-      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
-    else {
-      fileProblem = "无法读取粘贴的图片。"
-      return
-    }
-    let directory = Self.imageDirectory(id)
+  private static func writeImagePNG(_ data: Data, roomID: UUID) throws -> URL {
+    guard let png = prepareImagePNG(data) else { throw Fail("无法读取粘贴的图片。") }
+    let directory = Self.imageDirectory(roomID)
     let file = directory.appendingPathComponent("截图-" + UUID().uuidString + ".png")
     do {
       try FileManager.default.createDirectory(
         at: directory, withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
       try png.write(to: file, options: .atomic)
+      return file
+    } catch { throw Fail("无法保存粘贴的图片。") }
+  }
+
+  func addImage(_ data: Data) {
+    do {
+      let file = try Self.writeImagePNG(data, roomID: id)
       addFiles([file])
-    } catch { fileProblem = "无法保存粘贴的图片。" }
+    } catch {
+      fileProblem = (error as? Fail)?.description ?? "无法保存粘贴的图片。"
+    }
   }
 
   func removeAttachment(_ url: URL) {
@@ -125,13 +206,25 @@ extension Room {
     }
     guard !items.isEmpty else { return false }
     loadingFiles += items.count
-    var results = [Data?](repeating: nil, count: items.count)
+    let roomID = id
+    var outcomes = [Result<URL, Fail>?](repeating: nil, count: items.count)
     let group = DispatchGroup()
     for (i, item) in items.enumerated() {
       group.enter()
       item.0.loadDataRepresentation(forTypeIdentifier: item.1) { data, _ in
+        let result: Result<URL, Fail> = {
+          guard let data else { return .failure(Fail("部分文件读取失败。")) }
+          if item.1 == UTType.fileURL.identifier {
+            guard let file = URL(dataRepresentation: data, relativeTo: nil), file.isFileURL else {
+              return .failure(Fail("无法读取文件路径。"))
+            }
+            return .success(file)
+          }
+          do { return .success(try Self.writeImagePNG(data, roomID: roomID)) }
+          catch { return .failure((error as? Fail) ?? Fail("无法保存粘贴的图片。")) }
+        }()
         DispatchQueue.main.async {
-          results[i] = data
+          outcomes[i] = result
           group.leave()
         }
       }
@@ -140,21 +233,16 @@ extension Room {
       loadingFiles -= items.count
       guard groups.rooms[id] === self else { return }
       var problem = ""
-      for (i, data) in results.enumerated() {
-        guard let data else {
-          problem = "部分文件读取失败。"
-          continue
+      var added = [URL]()
+      for outcome in outcomes {
+        switch outcome {
+        case .success(let file): added.append(file)
+        case .failure(let err): problem = err.description
+        case nil: problem = "部分文件读取失败。"
         }
-        if items[i].1 == UTType.fileURL.identifier {
-          guard let file = URL(dataRepresentation: data, relativeTo: nil), file.isFileURL
-          else {
-            problem = "无法读取文件路径。"
-            continue
-          }
-          addFiles([file])
-        } else {
-          addImage(data)
-        }
+      }
+      if !added.isEmpty {
+        addFiles(added)
         if !fileProblem.isEmpty { problem = fileProblem }
       }
       fileProblem = problem
@@ -224,21 +312,26 @@ private struct FileThumbnail: View {
   @State private var thumbnail: CGImage?
   var body: some View {
     if let tile, isChatImage(file) {
+      let pixels = tile.width > 112 ? 384 : 256
+      let shown = thumbnail ?? cachedImagePreview(file, pixels: pixels)
       Group {
-        if let thumbnail {
-          Image(decorative: thumbnail, scale: 2).resizable().scaledToFit()
+        if let shown {
+          Image(decorative: shown, scale: 2).resizable().scaledToFit()
         } else {
           Image(systemName: "photo").foregroundStyle(.secondary)
         }
       }.clipShape(RoundedRectangle(cornerRadius: 5))
         .task(id: file) {
+          if let hit = cachedImagePreview(file, pixels: pixels) {
+            thumbnail = hit
+            return
+          }
           let url = file
-          let pixels = tile.width > 112 ? 384 : 256
           thumbnail = await Task.detached(priority: .utility) { imagePreview(url, pixels: pixels) }
             .value
         }
     } else {
-      let icon = Image(nsImage: NSWorkspace.shared.icon(forFile: file.path)).resizable()
+      let icon = Image(nsImage: cachedFileIcon(for: file)).resizable()
       let name = Text(verbatim: file.lastPathComponent).font(.system(size: 13, weight: .medium))
         .truncationMode(.middle)
       if tile != nil {
@@ -330,7 +423,18 @@ struct ReplyFiles {
     "rtf","pages","numbers","key","odt","ods","odp","tex","zip"
   ]
 
+  private static func resolveRoots(_ roots: [URL]) -> [(url: URL, prefix: String)] {
+    roots.map { root in
+      let dir = root.resolvingSymlinksInPath().path
+      return (root, dir == "/" ? "/" : dir + "/")
+    }
+  }
+
   static func localFile(_ link: URL, roots: [URL]) -> URL? {
+    localFile(link, resolvedRoots: resolveRoots(roots))
+  }
+
+  private static func localFile(_ link: URL, resolvedRoots: [(url: URL, prefix: String)]) -> URL? {
     guard link.scheme == nil || link.isFileURL, (link.host ?? "").isEmpty,
       !link.absoluteString.hasPrefix("//") else { return nil }
     let path = link.path
@@ -341,10 +445,9 @@ struct ReplyFiles {
       return readableFile(file) ? file : nil
     }
     guard !link.isFileURL else { return nil }
-    let matches = roots.compactMap { root -> URL? in
-      let file = root.appendingPathComponent(path, isDirectory: false).standardizedFileURL
-      let directory = root.resolvingSymlinksInPath().path
-      guard file.resolvingSymlinksInPath().path.hasPrefix(directory == "/" ? "/" : directory + "/"),
+    let matches = resolvedRoots.compactMap { entry -> URL? in
+      let file = entry.url.appendingPathComponent(path, isDirectory: false).standardizedFileURL
+      guard file.resolvingSymlinksInPath().path.hasPrefix(entry.prefix),
         readableFile(file) else { return nil }
       return file
     }
@@ -372,6 +475,9 @@ struct ReplyFiles {
     } catch { return nil }
   }
 
+  private static let resolveRegex = try! NSRegularExpression(
+    pattern: #"\]\(<?([^)\n>]+)>?\)|\x60([^\x60\n]+)\x60|(?:^|[\s：:（])((?:file:///|/)[^\s，。；）)]+)"#)
+
   func resolve(_ text: String, room: UUID, roots: [URL] = []) -> [URL] {
     var files = outputs.compactMap { output -> URL? in
       switch output {
@@ -379,11 +485,9 @@ struct ReplyFiles {
       case .embedded(let mime, let data): return Self.save(mime, data, in: Room.imageDirectory(room))
       }
     }
-    // Markdown destinations, quoted paths and bare absolute paths. Ignore web links.
-    let pattern = #"\]\(<?([^)\n>]+)>?\)|\x60([^\x60\n]+)\x60|(?:^|[\s：:（])((?:file:///|/)[^\s，。；）)]+)"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return uniqueFiles(files) }
+    let resolvedRoots = Self.resolveRoots(roots)
     let ns = text as NSString
-    for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+    for match in Self.resolveRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
       guard let range = (1...3).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }) else { continue }
       var raw = ns.substring(with: range)
       if range == match.range(at: 3) {
@@ -397,7 +501,7 @@ struct ReplyFiles {
         let link = URL(string: encoded) else { continue }
       let ext = link.pathExtension.lowercased()
       guard Self.documents.contains(ext) || UTType(filenameExtension: ext)?.conforms(to: .image) == true else { continue }
-      if let file = Self.localFile(link, roots: roots) { files.append(file) }
+      if let file = Self.localFile(link, resolvedRoots: resolvedRoots) { files.append(file) }
     }
     return uniqueFiles(files)
   }

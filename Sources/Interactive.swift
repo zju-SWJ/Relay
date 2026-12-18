@@ -1,5 +1,4 @@
-import Cocoa
-import SwiftUI
+import Foundation
 
 // Only show choices the CLI supports. A model's text never grants permission.
 struct ToolPermission {
@@ -110,13 +109,243 @@ struct ApprovalStopped: Error {
   let message: String
 }
 
+private struct WarmStale: Error {}
+
+final class CLIWarmPool {
+  struct Key: Equatable {
+    let target: Participant
+    let directory: String
+    let directoryArgs: [String]
+  }
+  private struct Ready {
+    let key: Key
+    let rpc: RPCConnection
+    let initInfo: JSON?
+    let timer: DispatchWorkItem
+  }
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "Relay.warm", qos: .utility, attributes: .concurrent)
+  private var ready = [Participant: Ready]()
+  private var warming = [Participant: (key: Key, token: UUID, rpc: RPCConnection?)]()
+  private var closed = false
+  private let idleTTL: TimeInterval = 120
+
+  func take(for key: Key) -> (rpc: RPCConnection, initInfo: JSON?)? {
+    var stale: RPCConnection?
+    let result: (RPCConnection, JSON?)? = lock.withLock {
+      guard let entry = ready[key.target] else { return nil }
+      ready.removeValue(forKey: key.target)
+      entry.timer.cancel()
+      if entry.key == key && entry.rpc.process.isRunning {
+        return (entry.rpc, entry.initInfo)
+      }
+      stale = entry.rpc
+      return nil
+    }
+    stale?.close()
+    return result
+  }
+
+  private func setReadyLocked(key: Key, rpc: RPCConnection, initInfo: JSON?) {
+    let timer = DispatchWorkItem { [weak self, rpc] in self?.expire(target: key.target, conn: rpc) }
+    ready[key.target] = Ready(key: key, rpc: rpc, initInfo: initInfo, timer: timer)
+    queue.asyncAfter(deadline: .now() + idleTTL, execute: timer)
+  }
+
+  func schedule(
+    key: Key, executable: URL, arguments: [String], directory: URL, env: [String: String],
+    delay: TimeInterval
+  ) {
+    var oldReady: RPCConnection?
+    var oldWarming: RPCConnection?
+    let token = UUID()
+    let shouldStart: Bool = lock.withLock {
+      guard !closed else { return false }
+      if let entry = ready[key.target], entry.key == key, entry.rpc.process.isRunning {
+        entry.timer.cancel()
+        setReadyLocked(key: entry.key, rpc: entry.rpc, initInfo: entry.initInfo)
+        return false
+      }
+      if warming[key.target]?.key == key { return false }
+      if let prev = ready.removeValue(forKey: key.target) {
+        prev.timer.cancel()
+        oldReady = prev.rpc
+      }
+      oldWarming = warming.removeValue(forKey: key.target)?.rpc
+      warming[key.target] = (key, token, nil)
+      return true
+    }
+    oldReady?.close()
+    oldWarming?.close()
+    guard shouldStart else { return }
+    let work = { [weak self] in
+      guard let self else { return }
+      let conn = RPCConnection()
+      conn.process.environment = env
+      let valid: Bool = self.lock.withLock {
+        guard !self.closed, self.warming[key.target]?.token == token else { return false }
+        self.warming[key.target]?.rpc = conn
+        return true
+      }
+      guard valid else { return }
+      do {
+        try conn.start(executable, arguments, in: directory)
+        let info: JSON?
+        if key.target == .gemini {
+          info = try conn.result("initialize", CLIJob.acpInitializeParams)
+        } else {
+          try conn.initializeCodex(experimental: true)
+          info = nil
+        }
+        guard conn.process.isRunning else { throw WarmStale() }
+        var discard = false
+        self.lock.withLock {
+          guard !self.closed, self.warming[key.target]?.token == token else {
+            discard = true
+            return
+          }
+          self.warming.removeValue(forKey: key.target)
+          self.setReadyLocked(key: key, rpc: conn, initInfo: info)
+        }
+        if discard { conn.close() }
+      } catch {
+        conn.close()
+        self.lock.withLock {
+          if self.warming[key.target]?.token == token { self.warming.removeValue(forKey: key.target) }
+        }
+      }
+    }
+    if delay > 0 { queue.asyncAfter(deadline: .now() + delay, execute: work) }
+    else { queue.async(execute: work) }
+  }
+
+  private func expire(target: Participant, conn: RPCConnection) {
+    let removed: RPCConnection? = lock.withLock {
+      guard let entry = ready[target], entry.rpc === conn else { return nil }
+      ready.removeValue(forKey: target)
+      return entry.rpc
+    }
+    removed?.close()
+  }
+
+  func shutdown() {
+    let conns: [RPCConnection] = lock.withLock {
+      closed = true
+      ready.values.forEach { $0.timer.cancel() }
+      let list = ready.values.map(\.rpc) + warming.values.compactMap(\.rpc)
+      ready.removeAll()
+      warming.removeAll()
+      return list
+    }
+    conns.forEach { $0.close() }
+  }
+}
+
 final class CLIJob {
+  fileprivate static let acpInitializeParams: JSON = [
+    "protocolVersion": 1, "clientInfo": ["name": "relay", "version": "0.10"],
+    "clientCapabilities": ["terminal": false],
+  ]
+  private static let archiveLock = NSLock()
+  private static let archiveQueue = DispatchQueue(
+    label: "Relay.archive", qos: .utility, attributes: .concurrent)
+  private static var archivedThreads = Set<String>()
+  private static var pendingArchives = [String: DispatchGroup]()
+  private static var activeArchiveRPCs = [UUID: RPCConnection]()
+  private static let warmPool = CLIWarmPool()
+
+  private static func markArchived(_ threadID: String) {
+    archiveLock.withLock { _ = archivedThreads.insert(threadID) }
+  }
+
+  private static func takeArchived(_ threadID: String) -> Bool {
+    archiveLock.withLock { archivedThreads.remove(threadID) != nil }
+  }
+
+  private static func waitPendingArchive(for threadID: String) {
+    archiveLock.withLock { pendingArchives[threadID] }?.wait()
+  }
+
+  private static func archiveThread(_ threadID: String, on rpc: RPCConnection) {
+    guard rpc.process.isRunning else { return }
+    let timeout = DispatchWorkItem { [proc = rpc.process] in terminateProcess(proc) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
+    defer { timeout.cancel() }
+    if (try? rpc.result("thread/archive", ["threadId": threadID])) != nil {
+      markArchived(threadID)
+    }
+  }
+
+  private static func archiveInBackground(threadID: String, rpc: RPCConnection) {
+    let token = UUID()
+    let group = DispatchGroup()
+    group.enter()
+    archiveLock.withLock {
+      pendingArchives[threadID] = group
+      activeArchiveRPCs[token] = rpc
+    }
+    archiveQueue.async {
+      defer {
+        rpc.close()
+        archiveLock.withLock {
+          activeArchiveRPCs.removeValue(forKey: token)
+          if pendingArchives[threadID] === group { pendingArchives.removeValue(forKey: threadID) }
+        }
+        group.leave()
+      }
+      archiveThread(threadID, on: rpc)
+    }
+  }
+
+  private static func processEnvironment() -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] =
+      (env["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin:" + NSHomeDirectory()
+      + "/.local/bin"
+    return env
+  }
+
+  private static func launchSpec(
+    for target: Participant, config: IndependentConfig
+  ) throws -> (key: CLIWarmPool.Key, executable: URL, arguments: [String]) {
+    let geminiTarget = target == .gemini
+    let executable = geminiTarget ? try agyExecutable() : URL(fileURLWithPath: cli)
+    let arguments =
+      geminiTarget
+      ? ["acp"] + config.directoryArgs
+      : ["app-server", "--stdio", "--enable", "default_mode_request_user_input"]
+    let key = CLIWarmPool.Key(
+      target: target, directory: config.directory.path,
+      directoryArgs: geminiTarget ? config.directoryArgs : [])
+    return (key, executable, arguments)
+  }
+
+  static func prewarm(for target: Participant, config: IndependentConfig) {
+    #if !RELAY_TESTS
+      guard let spec = try? launchSpec(for: target, config: config) else { return }
+      warmPool.schedule(
+        key: spec.key, executable: spec.executable, arguments: spec.arguments,
+        directory: config.directory, env: processEnvironment(),
+        delay: target == .gemini ? 0.25 : 0.1)
+    #endif
+  }
+
+  static func shutdown() {
+    warmPool.shutdown()
+    let groups = archiveLock.withLock { Array(pendingArchives.values) }
+    let deadline = DispatchTime.now() + 0.5
+    for group in groups { _ = group.wait(timeout: deadline) }
+    let remaining = archiveLock.withLock { Array(activeArchiveRPCs.values) }
+    for conn in remaining { conn.close() }
+  }
+
   var activity = ActivityFeed()
   private var outputs = ReplyFiles()
   private(set) var files = [URL]()
   private let roomID: UUID
   init(roomID: UUID = UUID()) { self.roomID = roomID }
   private var rpc = RPCConnection()
+  private var usingWarm = false
   private var process: Process { rpc.process }
   private var acp: Bool { rpc.acp }
   private let lock = NSCondition()
@@ -132,14 +361,21 @@ final class CLIJob {
   // The preview never supplies the final result. Batch deltas before updating the UI.
   private var text = ""
   private var messageID: String?
-  private var draft = ""
+  private var pendingDelta = ""
+  private var pendingReplace = false
+  private var previewAccumulated = ""
   private var scheduled = false
   var onPreview: ((String) -> Void)?
 
   private func preview(_ value: String, replace: Bool = false) {
     guard onPreview != nil else { return }
     let schedule = lock.withLock {
-      if replace { draft = value } else { draft += value }
+      if replace {
+        pendingDelta = value
+        pendingReplace = true
+      } else {
+        pendingDelta += value
+      }
       guard !scheduled else { return false }
       scheduled = true
       return true
@@ -147,11 +383,17 @@ final class CLIJob {
     guard schedule else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
       guard let self else { return }
-      let snapshot = lock.withLock {
+      let (delta, replace) = lock.withLock {
         self.scheduled = false
-        return self.draft
+        let d = self.pendingDelta
+        let r = self.pendingReplace
+        self.pendingDelta = ""
+        self.pendingReplace = false
+        return (d, r)
       }
-      onPreview?(snapshot)
+      if replace { self.previewAccumulated = delta }
+      else if !delta.isEmpty { self.previewAccumulated += delta }
+      onPreview?(self.previewAccumulated)
     }
   }
 
@@ -181,42 +423,26 @@ final class CLIJob {
     if cancelled { throw Skip() }
   }
   static func isTransientAuthError(_ error: Error) -> Bool {
-    let text: String
-    if let failure = error as? ResumeFailure { text = failure.message }
-    else if let fail = error as? Fail { text = fail.description }
-    else { text = error.localizedDescription }
+    let text = (error as? ResumeFailure)?.message ?? error.localizedDescription
     let lower = text.lowercased()
-    return lower.contains("authentication required")
-      || lower.contains("unauthenticated")
-      || lower.contains("auth required")
-      || lower.contains("not authenticated")
-      || text.contains("需要认证")
-      || text.contains("身份验证")
+    return ["authentication required", "unauthenticated", "auth required", "not authenticated",
+      "需要认证", "身份验证"].contains(where: lower.contains)
   }
-  private func ask(_ raw: JSON) throws -> [String] {
-    try ask(ChoicePrompt(raw))
-  }
+  private func ask(_ raw: JSON) throws -> [String] { try ask(ChoicePrompt(raw)) }
   private func ask(_ prompt: ChoicePrompt) throws -> [String] {
     let request = ChoiceWait(prompt)
-    lock.lock()
-    if cancelled || !process.isRunning {
-      let stopped = cancelled
-      lock.unlock()
-      throw stopped ? Skip() : Fail("模型连接已结束，未收到完整回复。")
+    try lock.withLock {
+      guard !cancelled, process.isRunning else {
+        throw cancelled ? Skip() : Fail("模型连接已结束，未收到完整回复。")
+      }
+      waiting = request
     }
-    waiting = request
-    lock.unlock()
     choice?(request)
-    defer {
-      lock.lock()
-      waiting = nil
-      lock.unlock()
-    }
+    defer { lock.withLock { waiting = nil } }
     do {
       return try request.wait()
     } catch is Skip {
-      let stopped = lock.withLock { cancelled }
-      throw stopped ? Skip() : Fail("模型连接已结束，未收到完整回复。")
+      throw lock.withLock { cancelled } ? Skip() : Fail("模型连接已结束，未收到完整回复。")
     }
   }
   private func askText(_ data: JSON) throws -> String {
@@ -404,10 +630,26 @@ final class CLIJob {
   private func openSession(
     _ params: JSON, previous: String?, fork: Bool, canFork: Bool, unarchived: Bool = false
   ) throws {
-    let method: String
-    if previous == nil { method = acp ? "session/new" : "thread/start" }
-    else if fork { method = acp ? "session/fork" : "thread/fork" }
-    else { method = acp ? "session/resume" : "thread/resume" }
+    var didUnarchive = unarchived
+    if !acp, !didUnarchive, let previous {
+      Self.waitPendingArchive(for: previous)
+      if Self.takeArchived(previous) {
+        do {
+          _ = try request("thread/unarchive", ["threadId": previous])
+          didUnarchive = true
+        } catch is Skip {
+          throw Skip()
+        } catch {
+          if usingWarm && !process.isRunning && !lock.withLock({ cancelled }) {
+            Self.markArchived(previous)
+            throw WarmStale()
+          }
+          // Thread may have been unarchived externally; continue to resume/fork.
+        }
+      }
+    }
+    let prefix = acp ? "session/" : "thread/"
+    let method = prefix + (previous == nil ? (acp ? "new" : "start") : (fork ? "fork" : "resume"))
     do {
       if fork && (previous == nil || !canFork) { throw Fail("当前会话无法创建分支。") }
       let result = try request(method, params)
@@ -416,11 +658,14 @@ final class CLIJob {
         previous == nil || (fork ? previous != id : previous == id)
       else { throw Fail("未能确认会话。") }
       session = id
-    } catch where previous != nil || (acp && Self.isTransientAuthError(error)) {
+    } catch {
+      if usingWarm && !process.isRunning && !lock.withLock({ cancelled }) { throw WarmStale() }
+      guard previous != nil || (acp && Self.isTransientAuthError(error)) else { throw error }
       let reason = (error as? Fail)?.description ?? error.localizedDescription
-      if !acp, !unarchived, let previous, reason.contains("is archived") {
+      if !acp, !didUnarchive, let previous, reason.contains("is archived") {
         do {
           _ = try request("thread/unarchive", ["threadId": previous])
+          _ = Self.takeArchived(previous)
         } catch {
           let detail = (error as? Fail)?.description ?? error.localizedDescription
           throw ResumeFailure(message: "无法取消归档原对话。" + detail, canFork: canFork)
@@ -433,7 +678,7 @@ final class CLIJob {
         if !acp { forkParams["deferGoalContinuation"] = true }
         autoForked = true
         try openSession(
-          forkParams, previous: previous, fork: true, canFork: canFork, unarchived: unarchived)
+          forkParams, previous: previous, fork: true, canFork: canFork, unarchived: didUnarchive)
         return
       }
       let message = reason.contains("already has an active writer")
@@ -443,10 +688,23 @@ final class CLIJob {
     }
   }
 
+  private func detachRPC() -> RPCConnection? {
+    lock.withLock {
+      guard !cancelled, rpc.process.isRunning else { return nil }
+      let current = rpc
+      current.process.terminationHandler = nil
+      rpc = RPCConnection()
+      return current
+    }
+  }
+
   private func gpt(
-    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool
+    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool,
+    initialized: Bool = false
   ) throws {
-    try rpc.initializeCodex(experimental: true)
+    if !initialized {
+      try rpc.initializeCodex(experimental: true)
+    }
     var p: JSON = [
       "model": config.gpt.id, "cwd": config.directory.path,
       "runtimeWorkspaceRoots": config.roots.map { $0.path },
@@ -463,10 +721,13 @@ final class CLIJob {
     defer {
       turn = ""
       if !session.isEmpty && !lock.withLock({ cancelled }) && process.isRunning {
-        let timeout = DispatchWorkItem { [process] in terminateProcess(process) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
-        defer { timeout.cancel() }
-        _ = try? rpc.result("thread/archive", ["threadId": session])
+        #if RELAY_TESTS
+          Self.archiveThread(session, on: rpc)
+        #else
+          if let detached = detachRPC() {
+            Self.archiveInBackground(threadID: session, rpc: detached)
+          }
+        #endif
       }
     }
     var args: JSON = ["threadId": session, "model": config.gpt.id, "input": try q.inputParts(gemini: false)]
@@ -502,14 +763,10 @@ final class CLIJob {
     }
   }
   private func gemini(
-    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool
+    _ config: IndependentConfig, _ q: Question, _ previous: String?, fork: Bool,
+    initInfo: JSON? = nil
   ) throws {
-    let info = try request(
-      "initialize",
-      [
-        "protocolVersion": 1, "clientInfo": ["name": "relay", "version": "0.10"],
-        "clientCapabilities": ["terminal": false],
-      ])
+    let info = try initInfo ?? request("initialize", Self.acpInitializeParams)
     var p: JSON = ["cwd": config.directory.path, "mcpServers": []]
     if let previous { p["sessionId"] = previous }
     let capabilities = info["agentCapabilities"] as? JSON
@@ -543,26 +800,36 @@ final class CLIJob {
       parts = [["type": "text", "text": replies.joined(separator: "\n")]]
     }
   }
+  private func installTerminationHandler(on connection: RPCConnection) {
+    connection.process.terminationHandler = { [weak self] _ in
+      self?.lock.withLock { self?.waiting }?.cancel()
+    }
+  }
+  private func adoptWarm(_ key: CLIWarmPool.Key) throws -> JSON? {
+    try lock.withLock {
+      guard !cancelled else { throw Skip() }
+      guard let warm = Self.warmPool.take(for: key) else { return nil }
+      rpc = warm.rpc
+      usingWarm = true
+      installTerminationHandler(on: rpc)
+      return warm.initInfo
+    }
+  }
   private func startProcess(
     _ executable: URL, _ arguments: [String], in directory: URL, env: [String: String], fresh: Bool
   ) throws {
-    lock.lock()
-    do {
+    let target: RPCConnection = try lock.withLock {
       guard !cancelled else { throw Skip() }
       if fresh { rpc = RPCConnection() }
+      usingWarm = false
       rpc.process.environment = env
-      rpc.process.terminationHandler = { [weak self] _ in
-        guard let self else { return }
-        self.lock.lock()
-        let outstanding = self.waiting
-        self.lock.unlock()
-        outstanding?.cancel()
-      }
-      try rpc.start(executable, arguments, in: directory)
-      lock.unlock()
-    } catch {
-      lock.unlock()
-      throw error
+      installTerminationHandler(on: rpc)
+      return rpc
+    }
+    try target.start(executable, arguments, in: directory)
+    if lock.withLock({ cancelled }) {
+      target.close()
+      throw Skip()
     }
   }
   func run(
@@ -571,17 +838,19 @@ final class CLIJob {
   ) throws -> String {
     self.choice = choice
     self.onReceipt = started
-    let geminiTarget = q.target == .gemini
-    let executable = geminiTarget ? try agyExecutable() : URL(fileURLWithPath: cli)
-    let arguments =
-      geminiTarget
-      ? ["acp"] + config.directoryArgs
-      : ["app-server", "--stdio", "--enable", "default_mode_request_user_input"]
-    var env = ProcessInfo.processInfo.environment
-    env["PATH"] =
-      (env["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin:" + NSHomeDirectory()
-      + "/.local/bin"
-    try startProcess(executable, arguments, in: config.directory, env: env, fresh: false)
+    let spec = try Self.launchSpec(for: q.target, config: config)
+    let env = Self.processEnvironment()
+    var warmInitInfo = try adoptWarm(spec.key)
+    if !usingWarm {
+      try startProcess(spec.executable, spec.arguments, in: config.directory, env: env, fresh: false)
+    }
+    func restartFresh(after delay: TimeInterval = 0) throws {
+      rpc.close()
+      if delay > 0 { try sleepBeforeRetry(delay) }
+      session = ""
+      warmInitInfo = nil
+      try startProcess(spec.executable, spec.arguments, in: config.directory, env: env, fresh: true)
+    }
     defer {
       rpc.close()
       self.choice = nil
@@ -598,26 +867,29 @@ final class CLIJob {
       var attempt = 0
       while true {
         do {
-          try gemini(config, q, previous, fork: fork)
+          try gemini(config, q, previous, fork: fork, initInfo: warmInitInfo)
           break
         } catch {
           // Only auto-retry before session/prompt is sent, using a fresh agy acp process.
-          guard turn.isEmpty, attempt < delays.count, Self.isTransientAuthError(error) else {
+          guard turn.isEmpty, usingWarm || (attempt < delays.count && Self.isTransientAuthError(error)) else {
             throw error
           }
-          let delay = delays[attempt]
-          attempt += 1
-          rpc.close()
-          try sleepBeforeRetry(delay)
-          session = ""
-          try startProcess(executable, arguments, in: config.directory, env: env, fresh: true)
+          if usingWarm {
+            try restartFresh()
+          } else {
+            let delay = delays[attempt]
+            attempt += 1
+            try restartFresh(after: delay)
+          }
         }
       }
-      if let sample = activity.context {
-        activity.context?.compactionLimit = GeminiContext.limit(session: session, sample: sample, latest: true)
-      }
     } else {
-      try gpt(config, q, previous, fork: fork)
+      do {
+        try gpt(config, q, previous, fork: fork, initialized: usingWarm)
+      } catch is WarmStale {
+        try restartFresh()
+        try gpt(config, q, previous, fork: fork, initialized: false)
+      }
     }
     guard !lock.withLock({ cancelled }) else { throw Skip() }
     files = outputs.resolve(text, room: roomID, roots: config.roots)

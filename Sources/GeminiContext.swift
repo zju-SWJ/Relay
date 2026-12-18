@@ -4,6 +4,12 @@ import SQLite3
 // ACP reports the raw window. agy keeps the auto-compaction limit in the
 // executor's checkpoint config. Only consult the current CLI session, read-only.
 enum GeminiContext {
+  private static let cache: NSCache<NSString, NSNumber> = {
+    let c = NSCache<NSString, NSNumber>()
+    c.countLimit = 256
+    return c
+  }()
+
   static func limit(session: String, sample: ContextSample, latest: Bool,
                     root: URL = FileManager.default.homeDirectoryForCurrentUser
                       .appendingPathComponent(".gemini/antigravity-cli/conversations")) -> Int? {
@@ -15,9 +21,15 @@ enum GeminiContext {
     // connection may fail there. Never skip an active WAL or create sidecars.
     let live = fm.fileExists(atPath: wal)
     if live && !fm.fileExists(atPath: file.path + "-shm") { return nil }
+    func modified(_ path: String) -> Date? { try? fm.attributesOfItem(atPath: path)[.modificationDate] as? Date }
+    guard let before = modified(file.path) else { return nil }
+    let walStamp = live ? (modified(wal)?.timeIntervalSinceReferenceDate ?? 0) : -1
+    let cacheKey = "\(file.path)|\(before.timeIntervalSinceReferenceDate)|\(walStamp)|\(latest)|\(sample.used)|\(sample.capacity)" as NSString
+    if let hit = cache.object(forKey: cacheKey) {
+      let value = hit.intValue
+      return value > 0 ? value : nil
+    }
     let uri = file.absoluteString + (live ? "?mode=ro" : "?mode=ro&immutable=1")
-    func modified() -> Date? { try? fm.attributesOfItem(atPath: file.path)[.modificationDate] as? Date }
-    guard let before = modified() else { return nil }
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
     guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
@@ -31,7 +43,7 @@ enum GeminiContext {
 
     // A new reply must match the latest generation. Older Relay records lack
     // an execution ID, so only accept an unambiguous usage match in this session.
-    func find(_ table: String, _ extract: (Fields) -> Data?) -> Data? {
+    func find(_ table: String, firstOnly: Bool = false, _ extract: (Fields) -> Data?) -> Data? {
       var statement: OpaquePointer?
       defer { sqlite3_finalize(statement) }
       let sql = "SELECT data FROM \(table) ORDER BY idx DESC LIMIT \(latest ? 1 : 256)"
@@ -43,12 +55,15 @@ enum GeminiContext {
         case SQLITE_DONE: return match
         case SQLITE_ROW:
           let size = Int(sqlite3_column_bytes(statement, 0))
-          guard size > 0, size <= remaining, let bytes = sqlite3_column_blob(statement, 0),
-            let fields = Fields(Data(bytes: bytes, count: size)) else { return nil }
+          guard size > 0, size <= remaining, let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+          let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes), count: size, deallocator: .none)
+          guard let fields = Fields(view) else { return nil }
           remaining -= size
           if let value = extract(fields) {
-            guard match == nil || match == value else { return nil }
-            match = value
+            let owned = Data(value)
+            if firstOnly { return owned }
+            guard match == nil || match == owned else { return nil }
+            match = owned
           }
         default: return nil
         }
@@ -64,17 +79,23 @@ enum GeminiContext {
       else { return nil }
       return generation.blobs[4]
     }), !execution.isEmpty,
-      let data = find("executor_metadata", { executor in
+      let data = find("executor_metadata", firstOnly: true, { executor in
         // ExecutorMetadata.execution_id -> cascade_config.checkpoint_config
         guard executor.blobs[9] == execution else { return nil }
         return executor.message(10)?.blobs[2]
       }),
       let checkpoint = Fields(data), checkpoint.numbers[6] == 1,
       let limit = checkpoint.numbers[5], limit > 0, limit <= sample.capacity
-    else { return nil }
-    if !live {
-      guard !fm.fileExists(atPath: wal), modified() == before else { return nil }
+    else {
+      if !live, !fm.fileExists(atPath: wal), modified(file.path) == before {
+        cache.setObject(NSNumber(value: 0), forKey: cacheKey)
+      }
+      return nil
     }
+    if !live {
+      guard !fm.fileExists(atPath: wal), modified(file.path) == before else { return nil }
+    }
+    cache.setObject(NSNumber(value: limit), forKey: cacheKey)
     return limit
   }
 

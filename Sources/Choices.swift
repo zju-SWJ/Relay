@@ -7,7 +7,6 @@ struct ChoiceCard: View {
   @State private var picks = Set<Int>()
   @State private var custom = ""
   @State private var hovered: Int?
-  @FocusState private var typing: Bool
   private var prompt: ChoicePrompt { request.prompt }
   private var answers: [String] {
     let typed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,7 +71,10 @@ struct ChoiceCard: View {
         }
       }
       ScrollView {
-        Text(verbatim: permission.action).font(.system(size: 13, design: .monospaced))
+        let preview = permission.action.count > 24_000
+          ? String(permission.action.prefix(24_000)) + "\n\n…（内容过长，已省略剩余 \(permission.action.count - 24_000) 字符）"
+          : permission.action
+        Text(verbatim: preview).font(.system(size: 13, design: .monospaced))
           .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
       }.frame(maxHeight: 154).fixedSize(horizontal: false, vertical: true)
@@ -125,10 +127,8 @@ struct ChoiceCard: View {
         horizontal: false, vertical: true)
       Divider()
       HStack {
-        TextField("自己填写答案", text: $custom).textFieldStyle(.plain).font(.system(size: 14)).focused(
-          $typing
-        )
-        .onSubmit { submit() }
+        TextField("自己填写答案", text: $custom).textFieldStyle(.plain).font(.system(size: 14))
+          .onSubmit { submit() }
         Button("回复 " + model.rawValue) { submit() }.disabled(answers.isEmpty)
       }.padding(.leading, 3)
     }

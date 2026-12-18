@@ -104,27 +104,23 @@ struct CodexApprovals {
   private static func describe(_ permissions: JSON) -> String? {
     guard Set(permissions.keys).isSubset(of: ["network", "fileSystem"]) else { return nil }
     var lines = [String]()
-    for (key, value) in permissions where !(value is NSNull) {
-      guard let group = value as? JSON else { return nil }
-      if key == "fileSystem" {
-        for (field, data) in group where !(data is NSNull) {
-          switch field {
-          case "entries": guard data is [JSON] else { return nil }
-          case "read", "write": guard data is [String] else { return nil }
-          case "globScanMaxDepth": guard data is Int else { return nil }
-          default: return nil
-          }
-        }
-      }
-    }
-    if let network = permissions["network"] as? JSON {
-      guard Set(network.keys).isSubset(of: ["enabled"]) else { return nil }
-      if let raw = network["enabled"], !(raw is NSNull) {
-        guard let enabled = raw as? Bool else { return nil }
+    if let raw = permissions["network"], !(raw is NSNull) {
+      guard let network = raw as? JSON, Set(network.keys).isSubset(of: ["enabled"]) else { return nil }
+      if let flag = network["enabled"], !(flag is NSNull) {
+        guard let enabled = flag as? Bool else { return nil }
         if enabled { lines.append("访问网络") }
       }
     }
-    if let fs = permissions["fileSystem"] as? JSON {
+    if let raw = permissions["fileSystem"], !(raw is NSNull) {
+      guard let fs = raw as? JSON else { return nil }
+      for (field, data) in fs where !(data is NSNull) {
+        switch field {
+        case "entries": guard data is [JSON] else { return nil }
+        case "read", "write": guard data is [String] else { return nil }
+        case "globScanMaxDepth": guard data is Int else { return nil }
+        default: return nil
+        }
+      }
       if let limit = fs["globScanMaxDepth"] as? Int { lines.append("扫描深度  " + String(limit)) }
       let labels = ["read": "读取", "write": "写入", "deny": "禁止"]
       for key in ["read", "write"] {
