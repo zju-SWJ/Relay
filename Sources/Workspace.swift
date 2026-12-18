@@ -169,9 +169,20 @@ private struct RoomActivity: View {
   }
 }
 
+private struct SidebarRowID: Hashable {
+  let id: UUID
+  let archived: Bool
+}
+
+private extension GroupHistory.Entry {
+  // Include archived in the LazyVStack row identity so moving between sections rebuilds actions.
+  var sidebarRowID: SidebarRowID { SidebarRowID(id: id, archived: archived) }
+}
+
 private struct ChatRow<Actions: View>: View {
   let title: String
   let folder: String
+  var archived = false
   var unread = false
   var hasUpdate = false
   let selected: Bool
@@ -380,14 +391,14 @@ struct Workspace: View {
   }
   @ViewBuilder private func entryRow(_ entry: GroupHistory.Entry) -> some View {
     ChatRow(
-      title: entry.title, folder: entry.folderLabel,
+      title: entry.title, folder: entry.folderLabel, archived: entry.archived,
       unread: history.unread.contains(entry.id), hasUpdate: entry.hasUpdate,
       selected: history.active?.id == entry.id, room: history.rooms[entry.id]
     ) {
       open { history.open(entry.id) }
     } actions: {
       actions(entry)
-    }.id(entry.id)
+    }.id(entry.sidebarRowID)
   }
   private var list: some View {
     let request = SearchKey(text: key, limit: hitLimit, entries: history.entries.count)
@@ -399,14 +410,14 @@ struct Workspace: View {
         LazyVStack(alignment: .leading, spacing: 2) {
           if !matches.isEmpty {
             section("最近对话") {
-              ForEach(matches) { entryRow($0) }
+              ForEach(matches, id: \.sidebarRowID) { entryRow($0) }
             }
           }
           if !archivedMatches.isEmpty {
             if key.isEmpty {
               Section {
                 if showArchived {
-                  ForEach(archivedMatches) { entryRow($0) }
+                  ForEach(archivedMatches, id: \.sidebarRowID) { entryRow($0) }
                 }
               } header: {
                 Button {
@@ -425,7 +436,7 @@ struct Workspace: View {
               }
             } else {
               section("已归档") {
-                ForEach(archivedMatches) { entryRow($0) }
+                ForEach(archivedMatches, id: \.sidebarRowID) { entryRow($0) }
               }
             }
           }
@@ -467,8 +478,8 @@ struct Workspace: View {
         searched = request
       }
       .onChange(of: history.active?.id) { _, id in
-        guard let id else { return }
-        reader.scrollTo(id)
+        guard let id, let entry = history.entries[id] else { return }
+        reader.scrollTo(entry.sidebarRowID)
       }
     }
   }
