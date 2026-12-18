@@ -515,6 +515,10 @@ let multiQuestion = try ChoicePrompt([
   "question": "选多个", "options": ["1", "2"], "is_multi_select": true,
 ])
 check(multiQuestion.multiple && multiQuestion.options.count == 2, "Gemini 多选")
+let asyncCard = try ChoicePrompt(["title": "怎么清理？", "options": ["删 14 个", "全删"]])
+check(asyncCard.question == "怎么清理？" && asyncCard.options == ["删 14 个", "全删"], "解析 Codex 异步提问")
+let asyncFreeText = try ChoicePrompt(["title": "补充说明", "options": NSNull()])
+check(asyncFreeText.question == "补充说明" && asyncFreeText.options.isEmpty, "解析 Codex 异步自由输入提问")
 let activeRequest = ChoiceWait(card)
 let otherRequest = ChoiceWait(card)
 standalone.pending[.gpt] = Pending(choice: activeRequest, question: first[0])

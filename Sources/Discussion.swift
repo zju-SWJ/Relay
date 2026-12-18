@@ -471,6 +471,12 @@ struct Receipt {
   }
 }
 
+struct AsyncChoiceBatch {
+  let questionID: UUID
+  var pending: [ChoiceWait]
+  var answers: [(prompt: ChoicePrompt, answers: [String])] = []
+}
+
 struct Pending {
   var choice: ChoiceWait?
   let question: Question
@@ -594,6 +600,8 @@ struct MentionQuery: Equatable {
       if !followUps.isEmpty && pending.count != oldValue.count { armFollowUps() }
     }
   }
+  var asyncChoices = [Participant: [AsyncChoiceBatch]]()
+  @ObservationIgnored var deferredAsyncReplies = [Participant: AsyncChoiceBatch]()
   var notice = ""
   var interruptedTargets = [Participant]()
   @ObservationIgnored var interruptedQuestions = [Participant: UUID]()
@@ -726,6 +734,8 @@ struct MentionQuery: Equatable {
       selectedReply[questionID] = .gpt
     }
     for q in batch {
+      asyncChoices[q.target] = nil
+      deferredAsyncReplies[q.target] = nil
       pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
     }
     groups.save(self)
@@ -816,6 +826,10 @@ struct MentionQuery: Equatable {
       if hasPeer { markUnseenReply(q.target, for: q.line.id) }
     }
     groups.save(self)
+    if let deferred = deferredAsyncReplies.removeValue(forKey: q.target) {
+      sendAsyncChoiceReply(q.target, deferred)
+      return
+    }
     // Only mark unread once every running reply in this room has finished.
     if pending.values.allSatisfy({ $0.paused != nil }), q.followUpTo == nil || added {
       groups.markUnread(self)
@@ -830,6 +844,7 @@ struct MentionQuery: Equatable {
   }
   func pause(_ target: Participant, _ message: String) {
     pending[target]?.choice = nil
+    deferredAsyncReplies[target] = nil
     pending[target]?.resetActivity()
     pending[target]?.paused = message
     groups.save(self)

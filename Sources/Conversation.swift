@@ -1985,7 +1985,7 @@ private struct RoomComposer: View {
     return VStack(alignment: .leading, spacing: 10) {
       statusBar
       if let model = room.waitingForChoice,
-        let request = room.pending[model]?.choice
+        let request = room.activeChoice(for: model)
       {
         ChoiceCard(room: room, model: model, request: request).id(request.prompt.id)
       }

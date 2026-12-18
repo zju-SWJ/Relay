@@ -1201,4 +1201,98 @@ do {
     "forgetAsync 异步删除磁盘记录")
   groups.forget(other.id)
 }
+do {
+  // Codex request_user_input_async and send_message_to_user_async end-to-end flows.
+  try Data().write(to: releaseFile)
+  let steerFile = base.appendingPathComponent("GPT.steer")
+  try? FileManager.default.removeItem(at: steerFile)
+  let r = Room(independent: mockConfig)
+  groups.select(r)
+
+  // 1. Answered while turn is still running -> turn/steer succeeds and records choice.
+  r.input = "@GPT ASYNC_STEER"
+  r.send()
+  check(waitUntil { r.waitingForChoice == .gpt && r.activeChoice(for: .gpt)?.isAsync == true },
+    "运行中收到 Codex 异步提问卡片")
+  let q1 = r.activeChoice(for: .gpt)!
+  check(q1.prompt.question == "清理范围？" && q1.prompt.options == ["清理 14 个", "全部 15 个"],
+    "异步提问标题与选项完整")
+  r.respond(.gpt, q1, ["清理 14 个"])
+  check(waitUntil { r.pending.isEmpty && r.waitingForChoice == nil }, "turn/steer 送达后本轮正常完成")
+  check((try? String(contentsOf: steerFile, encoding: .utf8)) == "清理 14 个", "通过 turn/steer 传回所选答案")
+  check(r.discussion.lines.last?.text == "已按选择处理：清理 14 个", "本轮最终回复体现 steer 结果")
+  check(r.discussion.lines.contains { $0.choiceFor != nil && $0.speaker == "我" && $0.text == "清理 14 个" },
+    "steer 成功后记录追问和选择")
+
+  // 2. Answered while running, but turn/steer is rejected -> automatically falls back to next turn.
+  r.input = "@GPT ASYNC_STEER_REJECT"
+  r.send()
+  check(waitUntil { r.activeChoice(for: .gpt)?.prompt.question == "确认方案？" }, "收到待降级异步提问")
+  r.respond(.gpt, r.activeChoice(for: .gpt)!, ["方案 B"])
+  check(waitUntil {
+    r.pending.isEmpty && r.discussion.lines.contains { $0.speaker == "GPT" && $0.text == "本轮先总结" }
+      && r.discussion.lines.contains { $0.speaker == "我" && $0.text == "@GPT 方案 B" }
+      && r.discussion.lines.last?.text == "REPLY"
+  }, "turn/steer 被拒后在本轮结束时自动补发新一轮回复")
+
+  // 3. Turn completes BEFORE user answers (multi-question) -> card stays visible, answering preserves draft.
+  r.input = "@GPT ASYNC_AFTER_DONE"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.discussion.lines.last?.text == "清单已整理好，等你确认。" },
+    "最终回复不被前面的异步提问覆盖")
+  check(r.waitingForChoice == .gpt && r.pendingChoiceCount == 2, "轮次结束后未答异步提问卡仍保留")
+  r.input = "我的未发草稿"
+  let firstAsync = r.activeChoice(for: .gpt)!
+  check(firstAsync.prompt.question == "先选删除数量", "先展示第一题")
+  r.respond(.gpt, firstAsync, ["清理 14 个"])
+  check(r.pendingChoiceCount == 1 && r.activeChoice(for: .gpt)?.prompt.question == "是否保留清单"
+    && r.pending.isEmpty, "多题依次作答，未全部答完前不发送")
+  r.respond(.gpt, r.activeChoice(for: .gpt)!, ["保留"])
+  check(waitUntil { r.pending.isEmpty && r.waitingForChoice == nil }, "全部答完后发给 GPT 并完成")
+  let sentBody = try String(contentsOf: base.appendingPathComponent("GPT"), encoding: .utf8)
+  check(sentBody.contains("1. 先选删除数量\n清理 14 个") && sentBody.contains("2. 是否保留清单\n保留"),
+    "多题异步回答按题号合并发给 GPT")
+  check(r.input == "我的未发草稿", "回答异步提问卡片不破坏输入框草稿")
+
+  // 4. Async question with no separate final_answer -> fallback text succeeds; @Gemini keeps card, @GPT clears it.
+  r.input = "@GPT ASYNC_ONLY_QUESTION"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.discussion.lines.last?.text == "只发提问不发正文\n- 继续" },
+    "仅有异步提问而无后续正文时回退显示提问正文")
+  check(r.waitingForChoice == .gpt, "仅提问轮次结束后仍展示选择卡")
+  r.input = "@Gemini 旁问一句"
+  r.send()
+  check(waitUntil { r.pending.isEmpty }, "问 Gemini 正常完成")
+  check(r.waitingForChoice == .gpt, "发给 Gemini 不清除 GPT 的异步提问卡")
+  r.input = "@GPT 我直接文字回复"
+  r.send()
+  check(r.waitingForChoice == nil, "手动发给 GPT 时自动清除旧的异步提问卡")
+  check(waitUntil { r.pending.isEmpty }, "手动回复 GPT 完成")
+
+  // 5. Skipping an async question after turn completion dismisses it without starting a new turn.
+  r.input = "@GPT ASYNC_ONLY_QUESTION"
+  r.send()
+  check(waitUntil { r.pending.isEmpty && r.waitingForChoice == .gpt }, "再次收到异步提问")
+  let beforeSkipLines = r.discussion.lines.count
+  r.skipQuestion(.gpt, r.activeChoice(for: .gpt)!)
+  check(r.waitingForChoice == nil && r.pending.isEmpty && r.discussion.lines.count == beforeSkipLines,
+    "跳过异步提问直接关闭卡片且不触发新轮次")
+
+  // 6. send_message_to_user_async (delivery=async without questions) previews immediately and stays in final reply.
+  let nextGate = base.appendingPathComponent("stream-next")
+  try? FileManager.default.removeItem(at: nextGate)
+  r.input = "@GPT ASYNC_UPDATE_MSG"
+  r.send()
+  check(waitUntil { r.pending[.gpt]?.preview.contains("中途提醒：磁盘快满了") == true },
+    "异步提醒消息立即显示在流式预览中")
+  try Data().write(to: nextGate)
+  check(waitUntil { r.pending.isEmpty }, "异步提醒后的最终回复完成")
+  let combined = r.discussion.lines.last?.text ?? ""
+  check(combined.contains("中途提醒：磁盘快满了") && combined.contains("最终结果：任务完成"),
+    "最终回复保留异步提醒且不被覆盖")
+
+  try? FileManager.default.removeItem(at: nextGate)
+  try? FileManager.default.removeItem(at: steerFile)
+  groups.forget(r.id)
+}
 print("Relay passed \(count) checks")

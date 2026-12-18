@@ -536,6 +536,18 @@ extension Room {
               }
               groups.markUnread(self)
             }
+          },
+          asyncQuestions: { [weak self] prompts in
+            DispatchQueue.main.async { [weak self] in
+              guard let self, self.pending[target]?.token == slot.token, !prompts.isEmpty else { return }
+              let waits = prompts.map { ChoiceWait($0, isAsync: true) }
+              self.asyncChoices[target, default: []].append(
+                AsyncChoiceBatch(questionID: q.line.id, pending: waits))
+              if self.window?.isKeyWindow != true {
+                NSApp.requestUserAttention(.informationalRequest)
+              }
+              groups.markUnread(self)
+            }
           }
         ) { [weak self] session in
           DispatchQueue.main.async { [weak self] in
@@ -602,9 +614,47 @@ extension Room {
   }
 
   var waitingForChoice: Participant? {
-    Participant.allCases.filter { pending[$0]?.choice != nil }.min {
+    if let blocking = Participant.allCases.filter({ pending[$0]?.choice != nil }).min(by: {
       (pending[$0]?.choice?.arrived ?? .max) < (pending[$1]?.choice?.arrived ?? .max)
+    }) {
+      return blocking
     }
+    return Participant.allCases.filter { asyncChoices[$0]?.first?.pending.first != nil }.min {
+      (asyncChoices[$0]?.first?.pending.first?.arrived ?? .max)
+        < (asyncChoices[$1]?.first?.pending.first?.arrived ?? .max)
+    }
+  }
+  func activeChoice(for model: Participant) -> ChoiceWait? {
+    pending[model]?.choice ?? asyncChoices[model]?.first?.pending.first
+  }
+  var pendingChoiceCount: Int {
+    let blocking = pending.values.filter { $0.choice != nil }.count
+    let async = asyncChoices.values.joined().reduce(0) { $0 + $1.pending.count }
+    return blocking + async
+  }
+  private static func formatAsyncAnswers(_ items: [(prompt: ChoicePrompt, answers: [String])]) -> String {
+    if items.count == 1 {
+      return items[0].answers.joined(separator: "、")
+    }
+    return items.enumerated().map { index, item in
+      "\(index + 1). \(item.prompt.question)\n\(item.answers.joined(separator: "、"))"
+    }.joined(separator: "\n\n")
+  }
+  func sendAsyncChoiceReply(_ model: Participant, _ batch: AsyncChoiceBatch) {
+    guard !batch.answers.isEmpty, pending[model] == nil else { return }
+    let body = Self.formatAsyncAnswers(batch.answers)
+    let questions = discussion.begin([model], body, explicit: true, files: [], inlineImages: true, quotes: [])
+    lastActivity = Date()
+    archived = false
+    notice = ""
+    interruptedTargets.removeAll { $0 == model }
+    interruptedQuestions.removeValue(forKey: model)
+    groups.clearUnread(id)
+    for q in questions {
+      pending[q.target] = Pending(question: q, setting: independent.option(q.target).detail)
+    }
+    groups.save(self)
+    for q in questions { startJob(q, independent) }
   }
   func skipQuestion(_ model: Participant, _ request: ChoiceWait) {
     submitChoice(model, request, [])
@@ -614,17 +664,66 @@ extension Room {
     submitChoice(model, request, answers)
   }
   private func submitChoice(_ model: Participant, _ request: ChoiceWait, _ answers: [String]) {
-    guard pending[model]?.choice === request else { return }
-    pending[model]?.choice = nil
-    pending[model]?.phase = .waiting
-    lastActivity = Date()
-    if request.prompt.permission == nil, let id = pending[model]?.question.line.id {
-      discussion.recordChoice(model, prompt: request.prompt, answers: answers, for: id)
+    if pending[model]?.choice === request {
+      pending[model]?.choice = nil
+      pending[model]?.phase = .waiting
+      lastActivity = Date()
+      if request.prompt.permission == nil, let id = pending[model]?.question.line.id {
+        discussion.recordChoice(model, prompt: request.prompt, answers: answers, for: id)
+      }
+      request.resolve(answers)
+      groups.save(self)
+      return
     }
-    request.resolve(answers)
-    groups.save(self)
+    guard var queue = asyncChoices[model], !queue.isEmpty, queue[0].pending.first === request else { return }
+    var batch = queue[0]
+    batch.pending.removeFirst()
+    if !answers.isEmpty {
+      batch.answers.append((request.prompt, answers))
+    }
+    if !batch.pending.isEmpty {
+      queue[0] = batch
+      asyncChoices[model] = queue
+      return
+    }
+    queue.removeFirst()
+    asyncChoices[model] = queue.isEmpty ? nil : queue
+    guard !batch.answers.isEmpty else { return }
+    let replyText = Self.formatAsyncAnswers(batch.answers)
+    if let job = jobs[model], let slot = pending[model], slot.question.line.id == batch.questionID {
+      let token = slot.token
+      job.steer(replyText) { [weak self] outcome in
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { return }
+          switch outcome {
+          case .accepted:
+            self.lastActivity = Date()
+            for item in batch.answers {
+              self.discussion.recordChoice(model, prompt: item.prompt, answers: item.answers, for: batch.questionID)
+            }
+            groups.save(self)
+          case .rejected:
+            if self.pending[model] == nil {
+              self.sendAsyncChoiceReply(model, batch)
+            } else if self.pending[model]?.token == token {
+              self.deferredAsyncReplies[model] = batch
+            }
+          case .cancelled:
+            break
+          }
+        }
+      }
+    } else if pending[model] == nil {
+      sendAsyncChoiceReply(model, batch)
+    }
   }
   func stopJob(_ target: Participant) {
+    let stoppedQuestionID = pending[target]?.question.line.id
+    deferredAsyncReplies[target] = nil
+    if let stoppedQuestionID, var queue = asyncChoices[target] {
+      queue.removeAll { $0.questionID == stoppedQuestionID }
+      asyncChoices[target] = queue.isEmpty ? nil : queue
+    }
     jobs.removeValue(forKey: target)?.cancel()
     if let q = pending[target]?.question, discussion.unconfirmed.contains(q.line.id) {
       skip(target)

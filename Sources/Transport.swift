@@ -18,6 +18,7 @@ final class RPCConnection {
   private var readOffset = 0
   private let scratchCapacity = 65536
   private let scratch: UnsafeMutablePointer<UInt8>
+  private let sendLock = NSLock()
   private var sequence = 0
   private(set) var acp = false
 
@@ -41,7 +42,9 @@ final class RPCConnection {
     scratch.deallocate()
   }
   func close() {
-    try? input.fileHandleForWriting.close()
+    sendLock.withLock {
+      try? input.fileHandleForWriting.close()
+    }
     terminateProcess(process)
   }
   func initializeCodex(experimental: Bool = false) throws {
@@ -50,12 +53,20 @@ final class RPCConnection {
     _ = try result("initialize", params)
     try send(["method": "initialized"])
   }
+  func reserveID() -> Int {
+    sendLock.withLock {
+      sequence += 1
+      return sequence
+    }
+  }
   func send(_ obj: JSON) throws {
     var data = obj
     if acp { data["jsonrpc"] = "2.0" }
     var payload = try JSONSerialization.data(withJSONObject: data)
     payload.append(10)
-    try input.fileHandleForWriting.write(contentsOf: payload)
+    try sendLock.withLock {
+      try input.fileHandleForWriting.write(contentsOf: payload)
+    }
   }
   private func readIntoBuffer() throws -> Int {
     let fd = output.fileHandleForReading.fileDescriptor
@@ -98,8 +109,8 @@ final class RPCConnection {
   func result(_ name: String, _ params: JSON, onSent: () -> Void = {}, onEvent: (JSON) throws -> Void = { _ in }) throws
     -> JSON
   {
-    sequence += 1
-    try send(["method": name, "params": params, "id": sequence])
+    let id = reserveID()
+    try send(["method": name, "params": params, "id": id])
     onSent()
     while true {
       let msg = try next()
@@ -107,7 +118,7 @@ final class RPCConnection {
         try onEvent(msg)
         continue
       }
-      guard msg["id"] as? Int == sequence else { continue }
+      guard msg["id"] as? Int == id else { continue }
       if let error = msg["error"] as? JSON {
         throw Fail(String((error["message"] as? String ?? "请求未完成").prefix(200)))
       }

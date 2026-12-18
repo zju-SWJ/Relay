@@ -151,10 +151,10 @@ private struct RoomActivity: View {
   let room: Room
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var body: some View {
-    if !room.pending.isEmpty {
-      if room.waitingForChoice != nil {
-        Image(systemName: "questionmark.bubble.fill").foregroundStyle(.orange).help("等你选择")
-      } else if room.pending.values.allSatisfy({ $0.paused != nil }) {
+    if room.waitingForChoice != nil {
+      Image(systemName: "questionmark.bubble.fill").foregroundStyle(.orange).help("等你选择")
+    } else if !room.pending.isEmpty {
+      if room.pending.values.allSatisfy({ $0.paused != nil }) {
         Image(systemName: "pause.circle").foregroundStyle(.secondary).help("已暂停")
       } else {
         PulsingRunningDot(animating: !reduceMotion)

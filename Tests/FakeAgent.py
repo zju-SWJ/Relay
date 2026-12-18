@@ -184,6 +184,60 @@ for line in sys.stdin:
     emit(id=request["id"], result=result)
     if method == "turn/start":
         ids = dict(threadId=sid, turnId=turn)
+        if "ASYNC_STEER_REJECT" in params["input"][0]["text"]:
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="async-q-rej", type="agentMessage", phase="final_answer", delivery="async",
+                text="确认方案？",
+                questions=[dict(title="确认方案？", options=["方案 A", "方案 B"])])))
+            steer = json.loads(sys.stdin.readline())
+            assert steer["method"] == "turn/steer" and steer["params"]["expectedTurnId"] == turn
+            emit(id=steer["id"], error={"code": -32000, "message": "activeTurnNotSteerable"})
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="final-rej", type="agentMessage", phase="final_answer", text="本轮先总结")))
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
+        if "ASYNC_STEER" in params["input"][0]["text"]:
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="async-q-1", type="agentMessage", phase="final_answer", delivery="async",
+                text="清理范围？\n- 清理 14 个\n- 全部 15 个",
+                questions=[dict(title="清理范围？", options=["清理 14 个", "全部 15 个"])])))
+            steer = json.loads(sys.stdin.readline())
+            assert steer["method"] == "turn/steer" and steer["params"]["threadId"] == sid and steer["params"]["expectedTurnId"] == turn
+            steered = steer["params"]["input"][0]["text"]
+            pathlib.Path("GPT.steer").write_text(steered, encoding="utf-8")
+            emit(id=steer["id"], result={"turnId": turn})
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="final-steer", type="agentMessage", phase="final_answer", text="已按选择处理：" + steered)))
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
+        if "ASYNC_AFTER_DONE" in params["input"][0]["text"]:
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="async-q-done", type="agentMessage", phase="final_answer", delivery="async",
+                text="先选删除数量",
+                questions=[
+                    dict(title="先选删除数量", options=["清理 14 个", "只看清单"]),
+                    dict(title="是否保留清单", options=["保留", "删除"]),
+                ])))
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="final-done", type="agentMessage", phase="final_answer", text="清单已整理好，等你确认。")))
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
+        if "ASYNC_ONLY_QUESTION" in params["input"][0]["text"]:
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="async-q-only", type="agentMessage", phase="final_answer", delivery="async",
+                text="只发提问不发正文\n- 继续",
+                questions=[dict(title="只发提问不发正文", options=["继续"])])))
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
+        if "ASYNC_UPDATE_MSG" in params["input"][0]["text"]:
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="async-msg-1", type="agentMessage", phase="final_answer", delivery="async",
+                text="中途提醒：磁盘快满了")))
+            wait_for_release("stream-next")
+            emit(method="item/completed", params=dict(ids, item=dict(
+                id="final-upd", type="agentMessage", phase="final_answer", text="最终结果：任务完成")))
+            emit(method="turn/completed", params=dict(ids, turn=dict(id=turn, status="completed")))
+            continue
         if "STREAM_CHECK" in params["input"][0]["text"]:
             def message(item, phase, method, text=""):
                 emit(method="item/" + method, params=dict(ids, item=dict(

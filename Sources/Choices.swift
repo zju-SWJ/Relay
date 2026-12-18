@@ -53,7 +53,7 @@ struct ChoiceCard: View {
   private var stopMenu: some View {
     Menu {
       Button("停止 " + model.rawValue + " 的本轮任务") {
-        if room.pending[model]?.choice === request { room.stopJob(model) }
+        if room.pending[model] != nil { room.stopJob(model) }
       }
     } label: {
       Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
@@ -64,10 +64,11 @@ struct ChoiceCard: View {
       HStack(spacing: 8) {
         Face(model: model, size: 19)
         Text(prompt.question).font(.system(size: 15, weight: .medium))
-        stopMenu
-        if room.pending.values.filter({ $0.choice != nil }).count > 1 {
+        if room.pending[model] != nil { stopMenu }
+        let extra = room.pendingChoiceCount - 1
+        if extra > 0 {
           Spacer()
-          Text("还有 1 项待确认").font(.callout).foregroundStyle(.secondary)
+          Text("还有 \(extra) 项待确认").font(.callout).foregroundStyle(.secondary)
         }
       }
       ScrollView {
@@ -107,13 +108,14 @@ struct ChoiceCard: View {
         Face(model: model, size: 19)
         Text(model.rawValue).font(.system(size: 14, weight: .semibold))
         if prompt.multiple { Text("可多选").foregroundStyle(.secondary) }
-        if room.pending.values.filter({ $0.choice != nil }).count > 1 {
-          Text("还有 1 个问题").font(.callout).foregroundStyle(.secondary)
+        let extra = room.pendingChoiceCount - 1
+        if extra > 0 {
+          Text("还有 \(extra) 个问题").font(.callout).foregroundStyle(.secondary)
         }
-        stopMenu
+        if room.pending[model] != nil { stopMenu }
         Spacer()
         Button("跳过") { room.skipQuestion(model, request) }.buttonStyle(.link).font(.callout).help(
-          "不选任何答案，让模型继续")
+          request.isAsync ? "忽略这个问题" : "不选任何答案，让模型继续")
       }
       ScrollView {
         VStack(alignment: .leading, spacing: 3) {

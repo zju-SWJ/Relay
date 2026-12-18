@@ -63,7 +63,9 @@ struct ChoicePrompt: Identifiable {
     multiple = false
   }
   init(_ data: JSON) throws {
-    guard let text = data["question"] as? String, !text.isEmpty, data["isSecret"] as? Bool != true
+    guard let text = data["question"] as? String ?? data["title"] as? String,
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      data["isSecret"] as? Bool != true
     else { throw Fail("无法在群聊内显示此问题。") }
     permission = nil
     question = text
@@ -78,6 +80,7 @@ struct ChoicePrompt: Identifiable {
 final class ChoiceWait {
   let arrived = DispatchTime.now().uptimeNanoseconds
   let prompt: ChoicePrompt
+  let isAsync: Bool
   private let condition = NSCondition()
   private var answer: [String]?
   private var cancelled = false
@@ -87,7 +90,10 @@ final class ChoiceWait {
     condition.signal()
     condition.unlock()
   }
-  init(_ prompt: ChoicePrompt) { self.prompt = prompt }
+  init(_ prompt: ChoicePrompt, isAsync: Bool = false) {
+    self.prompt = prompt
+    self.isAsync = isAsync
+  }
   func resolve(_ value: [String]) {
     condition.lock()
     defer { condition.unlock() }
@@ -358,8 +364,13 @@ final class CLIJob {
   }
   private var session = ""
   private var turn = ""
+  enum SteerOutcome { case accepted, rejected, cancelled }
+  private var activeTurn: (threadId: String, turnId: String)?
+  private var pendingSteers = [Int: (SteerOutcome) -> Void]()
   // The preview never supplies the final result. Batch deltas before updating the UI.
   private var text = ""
+  private var asyncMessages = [String]()
+  private var asyncFallbackText = ""
   private var messageID: String?
   private var pendingDelta = ""
   private var pendingReplace = false
@@ -403,15 +414,52 @@ final class CLIJob {
   private var approvals = CodexApprovals()
   private var geminiCalls = [String: JSON]()
   private var choice: ((ChoiceWait) -> Void)?
+  private var onAsyncQuestions: (([ChoicePrompt]) -> Void)?
+  private func failPendingSteers(_ outcome: SteerOutcome = .rejected) {
+    let callbacks: [(SteerOutcome) -> Void] = lock.withLock {
+      activeTurn = nil
+      let list = Array(pendingSteers.values)
+      pendingSteers.removeAll()
+      return list
+    }
+    for cb in callbacks { cb(outcome) }
+  }
+  func steer(_ text: String, completion: @escaping (SteerOutcome) -> Void) {
+    let target: (conn: RPCConnection, threadId: String, turnId: String, id: Int)? = lock.withLock {
+      guard !cancelled, !rpc.acp, rpc.process.isRunning, let active = activeTurn else { return nil }
+      let id = rpc.reserveID()
+      pendingSteers[id] = completion
+      return (rpc, active.threadId, active.turnId, id)
+    }
+    guard let target else {
+      completion(lock.withLock { cancelled } ? .cancelled : .rejected)
+      return
+    }
+    let params: JSON = [
+      "threadId": target.threadId,
+      "expectedTurnId": target.turnId,
+      "input": [["type": "text", "text": text] as JSON],
+    ]
+    do {
+      try target.conn.send(["method": "turn/steer", "params": params, "id": target.id])
+    } catch {
+      let cb = lock.withLock { pendingSteers.removeValue(forKey: target.id) }
+      cb?(.rejected)
+    }
+  }
   func cancel() {
     lock.lock()
     cancelled = true
+    activeTurn = nil
     let current = rpc.process
     let request = waiting
+    let steers = Array(pendingSteers.values)
+    pendingSteers.removeAll()
     lock.broadcast()
     lock.unlock()
     terminateProcess(current)
     request?.cancel()
+    for cb in steers { cb(.cancelled) }
   }
   private func sleepBeforeRetry(_ seconds: TimeInterval) throws {
     let deadline = Date().addingTimeInterval(seconds)
@@ -488,8 +536,27 @@ final class CLIJob {
     guard let reject = permission.reject else { return cancel }
     return ["outcome": "selected", "optionId": reject]
   }
+  private func combinedReplyText() -> String {
+    let main = text.trimmingCharacters(in: .newlines)
+    let updates = asyncMessages.filter { msg in
+      let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+      return !trimmed.isEmpty && (main.isEmpty || !main.contains(trimmed))
+    }
+    if !updates.isEmpty {
+      return (updates + (main.isEmpty ? [] : [main])).joined(separator: "\n\n")
+    }
+    if !main.isEmpty { return text }
+    return asyncFallbackText
+  }
   private func handle(_ msg: JSON) throws {
-    guard let method = msg["method"] as? String else { return }
+    guard let method = msg["method"] as? String else {
+      if let id = msg["id"] as? Int,
+        let cb = lock.withLock({ pendingSteers.removeValue(forKey: id) })
+      {
+        cb(msg["error"] == nil ? .accepted : .rejected)
+      }
+      return
+    }
     let p = msg["params"] as? JSON ?? [:]
     if let id = msg["id"], !(id is NSNull) {
       if acp && method == "session/request_permission" {
@@ -593,18 +660,42 @@ final class CLIJob {
     guard item["type"] as? String == "agentMessage" else { return }
     let id = item["id"] as? String
     let commentary = item["phase"] as? String == "commentary"
-    if method == "item/started", !commentary {
+    let asyncDelivery = item["delivery"] as? String == "async"
+    if method == "item/started", !commentary, !asyncDelivery {
       messageID = id
-      preview(item["text"] as? String ?? "", replace: true)
+      let initial = item["text"] as? String ?? ""
+      let prefix = asyncMessages.isEmpty ? "" : asyncMessages.joined(separator: "\n\n") + "\n\n"
+      preview(prefix + initial, replace: true)
     } else if method == "item/completed" {
       if messageID == id {
         messageID = nil
-        if commentary { preview("", replace: true) }
+        if commentary { preview(combinedReplyText(), replace: true) }
+      }
+      if asyncDelivery {
+        if let list = item["questions"] as? [JSON], !list.isEmpty {
+          let prompts = list.compactMap { try? ChoicePrompt($0) }
+          if !prompts.isEmpty {
+            if let fallback = item["text"] as? String,
+              !fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+              asyncFallbackText = fallback
+            }
+            onAsyncQuestions?(prompts)
+            return
+          }
+        }
+        if let value = item["text"] as? String,
+          !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          asyncMessages.append(value)
+          preview(combinedReplyText(), replace: true)
+        }
+        return
       }
       // The completed item can revise the streamed text. Never append it a second time.
       if !commentary, let value = item["text"] as? String, !value.isEmpty {
         text = value
-        preview(value, replace: true)
+        preview(combinedReplyText(), replace: true)
       }
     }
   }
@@ -720,6 +811,7 @@ final class CLIJob {
     // Archive Relay's Codex thread when the turn ends so it stays out of Codex Desktop's sidebar.
     defer {
       turn = ""
+      failPendingSteers()
       if !session.isEmpty && !lock.withLock({ cancelled }) && process.isRunning {
         #if RELAY_TESTS
           Self.archiveThread(session, on: rpc)
@@ -740,6 +832,7 @@ final class CLIJob {
     })
     guard let id = (response["turn"] as? JSON)?["id"] as? String else { throw Fail("GPT 未开始回复。") }
     turn = id
+    lock.withLock { activeTurn = (session, id) }
     acknowledge()
     func finishIfCompleted(_ msg: JSON) throws -> Bool {
       try handle(msg)
@@ -747,6 +840,7 @@ final class CLIJob {
         params["threadId"] as? String == session,
         let t = params["turn"] as? JSON, t["id"] as? String == turn
       else { return false }
+      failPendingSteers()
       if let permissionIssue, t["status"] as? String == "interrupted" {
         throw ApprovalStopped(message: permissionIssue)
       }
@@ -834,9 +928,12 @@ final class CLIJob {
   }
   func run(
     _ config: IndependentConfig, _ q: Question, previous: String?, fork: Bool,
-    choice: @escaping (ChoiceWait) -> Void, started: @escaping (String) -> Void
+    choice: @escaping (ChoiceWait) -> Void,
+    asyncQuestions: @escaping ([ChoicePrompt]) -> Void = { _ in },
+    started: @escaping (String) -> Void
   ) throws -> String {
     self.choice = choice
+    self.onAsyncQuestions = asyncQuestions
     self.onReceipt = started
     let spec = try Self.launchSpec(for: q.target, config: config)
     let env = Self.processEnvironment()
@@ -854,6 +951,7 @@ final class CLIJob {
     defer {
       rpc.close()
       self.choice = nil
+      self.onAsyncQuestions = nil
       self.onReceipt = nil
     }
     if acp {
@@ -892,10 +990,11 @@ final class CLIJob {
       }
     }
     guard !lock.withLock({ cancelled }) else { throw Skip() }
-    files = outputs.resolve(text, room: roomID, roots: config.roots)
-    guard !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    let finalReply = combinedReplyText()
+    files = outputs.resolve(finalReply, room: roomID, roots: config.roots)
+    guard !files.isEmpty || !finalReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw Fail(permissionIssue ?? "未收到完整回复。")
     }
-    return text
+    return finalReply
   }
 }
